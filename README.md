@@ -40,6 +40,7 @@ Typical uses:
 - 🔍 **MD5 before / after** table; double-click to copy, right-click for SHA-256
 - 🎯 **Custom MD5 prefix**: get a hash that starts with `c0de`, `beef` or any other hex text
 - ↩️ **Restore originals**: undo a change and get the exact original bytes back
+- 👻 **No-marker mode**: leave out the app's marker if you don't need to restore
 - 🧬 **Many copies at once**: up to 50 unique copies of each file in one click
 - 👯 **Duplicate finder**: see which files in the list are identical
 - 📊 **CSV reports** that open in Excel
@@ -93,6 +94,8 @@ Optional extras:
 - **MD5 starts with**: up to 5 characters from `0-9` and `a-f`. Four take a
   fraction of a second per file, five usually a few seconds.
 - **Copies of each file**: how many unique copies to save.
+- **No marker**: adds only random text, without the app's name or a checksum.
+  Such files cannot be restored, so keep the originals.
 - **Find duplicates**: marks identical files as `Same #1`, `Same #2`, …
 - **Restore originals**: add files changed earlier and click it to undo the change.
 - **Save report…**: exports all results to CSV.
@@ -139,6 +142,7 @@ Done: 1 changed, 0 failed.
 | --- | --- |
 | `--md5-prefix HEX` | Find an MD5 that starts with these characters (up to 5) |
 | `-n, --copies N` | Save `N` copies of each file, each with its own hash |
+| `--no-marker` | Leave out the app's marker; such files cannot be restored |
 | `--restore` | Undo an earlier change and get the original bytes back |
 | `--find-duplicates` | Only list identical files |
 | `--report FILE` | Save the results to a CSV file |
@@ -169,7 +173,7 @@ viewers skip, so the pixels never change but the bytes (and the hash) do.
 
 | Format | Where the random data goes | File stays spec-valid |
 | --- | --- | :---: |
-| PNG | A `tEXt` chunk named `ChangeImageHash`, right before `IEND` | ✅ |
+| PNG | A `tEXt` chunk named `ChangeImageHash` (`Comment` without a marker), right before `IEND` | ✅ |
 | JPEG | A `COM` comment segment, after the JFIF/EXIF headers | ✅ |
 | GIF | A comment extension before the trailer (GIF87a is upgraded to 89a) | ✅ |
 | WEBP, BMP, TIFF, other | Appended after the end of the image data | Decoders ignore it |
@@ -188,6 +192,7 @@ different hashes. EXIF and other metadata are kept.
 
 > **Note:** the marker is not hidden. Anyone who looks inside the file can see
 > that this app changed it, and copies of one image share the same checksum.
+> With `--no-marker` neither is stored, but the 32 random characters are still there.
 
 > **Note:** this changes *cryptographic* hashes (MD5, SHA-1, SHA-256, …).
 > It does not change *perceptual* hashes (pHash, dHash) or anything that

@@ -66,10 +66,11 @@ def check_prefix(prefix: str) -> str:
     return prefix
 
 
-def randomize(data: bytes, md5_prefix: str = "") -> tuple[bytes, str]:
+def randomize(data: bytes, md5_prefix: str = "", marker: bool = True) -> tuple[bytes, str]:
     """Return ``(new_data, method)`` whose MD5 is new and starts with ``md5_prefix``.
 
-    A payload left by an earlier run is replaced, so files never keep growing.
+    A marked payload left by an earlier run is replaced, so files do not keep
+    growing. Without ``marker`` only random text is added, which cannot be undone.
     """
     prefix = check_prefix(md5_prefix)
     original = strip(data)
@@ -79,11 +80,11 @@ def randomize(data: bytes, md5_prefix: str = "") -> tuple[bytes, str]:
     plan = plan_injection(original, short_tail=bool(prefix))
     head_hash = hashlib.md5(plan.head)
     # Only the nonce at the end of the payload changes between attempts.
-    marker = make_payload(original, "")
+    fixed = make_payload(original, "") if marker else b""
     seed = secrets.token_hex(12)
     counter = secrets.randbits(32)
     while True:
-        tail = plan.build_tail(marker + f"{seed}{counter:08x}".encode("ascii"))
+        tail = plan.build_tail(fixed + f"{seed}{counter:08x}".encode("ascii"))
         attempt = head_hash.copy()
         attempt.update(tail)
         if attempt.hexdigest().startswith(prefix):
@@ -140,17 +141,19 @@ def change_hash(
     suffix: str = DEFAULT_SUFFIX,
     output_dir: str | os.PathLike[str] | None = None,
     md5_prefix: str = "",
+    marker: bool = True,
 ) -> Result:
     """Give ``source`` a new MD5/SHA-256 hash without changing how it looks.
 
     By default the original is left untouched and a copy is written next to
     it (or into ``output_dir``). With ``overwrite=True`` the original file is
     replaced instead. ``md5_prefix`` asks for an MD5 that starts with those
-    characters, for example ``"c0de"``.
+    characters, for example ``"c0de"``. ``marker=False`` leaves out the marker
+    that ``restore_original`` needs, so keep the original file yourself.
     """
     source = Path(source)
     data = source.read_bytes()
-    new_data, method = randomize(data, md5_prefix)
+    new_data, method = randomize(data, md5_prefix, marker)
     return _save(source, data, new_data, method, overwrite, suffix, output_dir)
 
 
@@ -166,7 +169,7 @@ def restore_original(
     data = source.read_bytes()
     original = strip(data)
     if original is None:
-        raise NotRestorableError("not changed by version 1.1+ of this app, or edited since")
+        raise NotRestorableError("no marker found, or the file was edited since")
     return _save(source, data, original, METHOD_RESTORED, overwrite, suffix, output_dir)
 
 

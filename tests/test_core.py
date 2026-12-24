@@ -80,6 +80,21 @@ def test_md5_prefix_keeps_pixels_and_can_be_restored(image_file: Path) -> None:
     assert restore_original(result.output).output.read_bytes() == image_file.read_bytes()
 
 
+@pytest.mark.parametrize("prefix", ["", "ab"])
+def test_no_marker_leaves_no_trace_of_the_app(image_file: Path, prefix: str) -> None:
+    change_hash(image_file, overwrite=True)  # an existing marker must go away too
+
+    result = change_hash(image_file, md5_prefix=prefix, marker=False)
+
+    data = result.output.read_bytes()
+    assert b"CIH:" not in data and b"ChangeImageHash" not in data
+    assert result.after.md5.startswith(prefix)
+    with Image.open(image_file) as before, Image.open(result.output) as after:
+        assert ImageChops.difference(before.convert("RGB"), after.convert("RGB")).getbbox() is None
+    with pytest.raises(NotRestorableError):
+        restore_original(result.output)
+
+
 def test_restore_after_several_changes(image_file: Path) -> None:
     original = image_file.read_bytes()
     first = change_hash(image_file, overwrite=True)

@@ -7,7 +7,8 @@ decoders skip.
 
 The payload starts with a marker and carries a checksum of the original file.
 That lets ``strip`` find it later and prove that removing it gives back the
-exact original bytes.
+exact original bytes. A payload can also be plain random text without a marker;
+such a change cannot be undone.
 """
 
 from __future__ import annotations
@@ -22,12 +23,16 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
 # Keyword of the PNG tEXt chunk we add, so the chunk is easy to recognise.
 PNG_KEYWORD = b"ChangeImageHash"
+# Standard keyword used instead when the payload has no marker.
+PNG_PLAIN_KEYWORD = b"Comment"
 
 # Human-readable names for the methods, shown in the CLI and the app.
 METHOD_PNG = "PNG text chunk"
 METHOD_JPEG = "JPEG comment"
 METHOD_GIF = "GIF comment"
 METHOD_APPEND = "Appended bytes"
+
+MARKER_START = b"CIH:"
 
 # CIH:<crc32 of the original>:<GIF version, or "-">:<32 hex characters>
 PAYLOAD_PATTERN = re.compile(rb"CIH:([0-9a-f]{8}):([79-]):[0-9a-f]{32}")
@@ -91,7 +96,8 @@ def _png_end(data: bytes) -> int:
 
 
 def _png_chunk(payload: bytes) -> bytes:
-    body = PNG_KEYWORD + b"\x00" + payload
+    keyword = PNG_KEYWORD if payload.startswith(MARKER_START) else PNG_PLAIN_KEYWORD
+    body = keyword + b"\x00" + payload
     crc = zlib.crc32(b"tEXt" + body)
     return struct.pack(">I", len(body)) + b"tEXt" + body + struct.pack(">I", crc)
 

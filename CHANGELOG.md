@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.2.0] - 2026-12-24
+
+### Added
+- No-marker mode (`--no-marker`): only random text is added, without the app's
+  name or a checksum of the original. Such files cannot be restored.
+
 ## [1.1.0] - 2026-12-24
 
 ### Added

@@ -72,6 +72,7 @@ class App(*_BASES):
         self.recursive = tk.BooleanVar(value=True)
         self.all_files = tk.BooleanVar(value=False)
         self.copies = tk.StringVar(value="1")
+        self.no_marker = tk.BooleanVar(value=False)
 
         self._build_header()
         self._build_drop_zone()
@@ -166,6 +167,9 @@ class App(*_BASES):
         ctk.CTkLabel(row, text="Copies of each file").pack(side="left")
         ctk.CTkOptionMenu(row, values=COPY_CHOICES, variable=self.copies, width=70).pack(
             side="left", padx=(8, 0)
+        )
+        ctk.CTkCheckBox(row, text="No marker (can't be restored)", variable=self.no_marker).pack(
+            side="left", padx=(20, 0)
         )
         self.report_button = self._secondary_button(row, "Save report…", self._save_report)
         self.report_button.pack(side="right")
@@ -310,6 +314,7 @@ class App(*_BASES):
             self._set_status("Stopping after the current file…")
             return
         overwrite = self._overwrite()
+        marker = not self.no_marker.get()
         copies = int(self.copies.get())
         try:
             prefix = check_prefix(self.prefix_entry.get())
@@ -322,8 +327,11 @@ class App(*_BASES):
 
         # Extra copies of a file are handled as separate jobs for the same row.
         jobs = [job for job in self._pending() for _ in range(copies)]
-        if self._confirm(jobs, overwrite):
-            self._run(jobs, lambda path: change_hash(path, overwrite=overwrite, md5_prefix=prefix))
+        if self._confirm(jobs, overwrite, restorable=marker):
+            self._run(
+                jobs,
+                lambda path: change_hash(path, overwrite=overwrite, md5_prefix=prefix, marker=marker),
+            )
 
     def restore(self) -> None:
         """Turn pending files that this app changed earlier back into the originals."""
@@ -345,13 +353,14 @@ class App(*_BASES):
     def _overwrite(self) -> bool:
         return self.save_mode.get() == "Overwrite original"
 
-    def _confirm(self, jobs: list[Job], overwrite: bool) -> bool:
+    def _confirm(self, jobs: list[Job], overwrite: bool, restorable: bool = True) -> bool:
         if not jobs:
             self._set_status("Nothing to do: add some images first.")
             return False
-        return not overwrite or messagebox.askyesno(
-            "Overwrite files?", f"{len(jobs)} file(s) will be modified in place. Continue?", parent=self
-        )
+        question = f"{len(jobs)} file(s) will be modified in place. Continue?"
+        if not restorable:
+            question = f"Without a marker this cannot be undone.\n\n{question}"
+        return not overwrite or messagebox.askyesno("Overwrite files?", question, parent=self)
 
     def _run(
         self,

@@ -50,6 +50,7 @@ def test_cli_rejects_overwrite_with_output_dir(tmp_path: Path) -> None:
         ["--copies", "2", "--overwrite"],
         ["--restore", "--md5-prefix", "ab"],
         ["--restore", "--find-duplicates"],
+        ["--restore", "--no-marker"],
     ],
 )
 def test_cli_rejects_bad_options(tmp_path: Path, options: list[str]) -> None:
@@ -81,6 +82,12 @@ def test_cli_restore(tmp_path: Path) -> None:
     assert main([str(image), "--restore", "--overwrite"]) == 0
     assert image.read_bytes() == original
     assert main([str(image), "--restore"]) == 1, "an untouched file cannot be restored"
+
+
+def test_cli_no_marker(tmp_path: Path) -> None:
+    image = make_image(tmp_path / "a.png")
+    assert main([str(image), "--no-marker"]) == 0
+    assert b"CIH:" not in (tmp_path / "a_unique.png").read_bytes()
 
 
 def test_cli_find_duplicates(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

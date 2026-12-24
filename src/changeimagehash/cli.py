@@ -72,6 +72,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="save N copies of each file, every one with its own hash",
     )
     parser.add_argument(
+        "--no-marker",
+        action="store_true",
+        help="do not add the marker of this app; such files cannot be restored",
+    )
+    parser.add_argument(
         "--overwrite", action="store_true", help="modify the original files instead of saving copies"
     )
     parser.add_argument(
@@ -95,8 +100,8 @@ def _check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
         parser.error("--overwrite and --output-dir cannot be used together")
     if args.overwrite and args.copies > 1:
         parser.error("--overwrite and --copies cannot be used together")
-    if args.restore and (args.copies > 1 or args.md5_prefix):
-        parser.error("--restore cannot be combined with --copies or --md5-prefix")
+    if args.restore and (args.copies > 1 or args.md5_prefix or args.no_marker):
+        parser.error("--restore cannot be combined with --copies, --md5-prefix or --no-marker")
     if args.find_duplicates and args.report:
         parser.error("--find-duplicates and --report cannot be used together")
 
@@ -154,7 +159,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if args.restore:
                     result = restore_original(path, **options)
                 else:
-                    result = change_hash(path, md5_prefix=args.md5_prefix, **options)
+                    result = change_hash(
+                        path, md5_prefix=args.md5_prefix, marker=not args.no_marker, **options
+                    )
                 results.append(result)
                 if not args.json:
                     _print_result(result)

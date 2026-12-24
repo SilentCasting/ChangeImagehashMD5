@@ -8,15 +8,26 @@ import subprocess
 import sys
 import threading
 import tkinter as tk
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 import customtkinter as ctk
 
 from changeimagehash import __version__
-from changeimagehash.core import IMAGE_EXTENSIONS, Result, change_hash, collect_files
-from changeimagehash.formats import FormatError
+from changeimagehash.core import (
+    IMAGE_EXTENSIONS,
+    METHOD_RESTORED,
+    Hashes,
+    Result,
+    change_hash,
+    check_prefix,
+    collect_files,
+    group_duplicates,
+    hash_file,
+    restore_original,
+)
+from changeimagehash.report import write_csv
 
 try:  # Drag & drop is optional: the app still works without tkinterdnd2.
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -30,7 +41,13 @@ TABLE_COLORS = {
     "Light": ("#ffffff", "#1f2328", "#cfe3ff", "#eef1f5"),
     "Dark": ("#24272b", "#e6e6e6", "#1f538d", "#2f3338"),
 }
-STATUS_PENDING, STATUS_DONE, STATUS_ERROR = "Pending", "Done", "Error"
+STATUS_PENDING, STATUS_DONE, STATUS_RESTORED, STATUS_ERROR = "Pending", "Done", "Restored", "Error"
+TAG_DUPLICATE = "duplicate"
+COPY_CHOICES = ["1", "2", "3", "5", "10", "25", "50"]
+
+# A job turns one file into a Result (change, restore) or just its Hashes (duplicate search).
+Job = tuple[str, Path]
+Action = Callable[[Path], "Result | Hashes"]
 
 # Mixing in DnDWrapper gives the CTk window the drop_target_register() API.
 _BASES = (ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,)
@@ -40,19 +57,21 @@ class App(*_BASES):
     def __init__(self, initial_paths: Sequence[str] = ()) -> None:
         super().__init__()
         self.title("Change Image Hash")
-        self.geometry("980x620")
-        self.minsize(760, 480)
+        self.geometry("1020x680")
+        self.minsize(900, 540)
         self._set_icon()
 
         self.dnd_enabled = self._init_dnd()
         self.paths: dict[str, Path] = {}  # table row id -> file
         self.results: dict[str, Result] = {}  # table row id -> finished result
         self.events: queue.Queue[tuple[str, str, object]] = queue.Queue()
-        self.worker: threading.Thread | None = None
+        self.stop_requested = threading.Event()
+        self.busy = False
 
         self.save_mode = tk.StringVar(value="Save a copy")
         self.recursive = tk.BooleanVar(value=True)
         self.all_files = tk.BooleanVar(value=False)
+        self.copies = tk.StringVar(value="1")
 
         self._build_header()
         self._build_drop_zone()
@@ -138,6 +157,34 @@ class App(*_BASES):
         )
         ctk.CTkCheckBox(row, text="All file types", variable=self.all_files).pack(side="left", padx=(16, 0))
 
+        row = ctk.CTkFrame(self, fg_color="transparent")
+        row.pack(fill="x", padx=20, pady=(0, 8))
+        ctk.CTkLabel(row, text="MD5 starts with").pack(side="left")
+        # No textvariable here: CTkEntry hides its placeholder when one is set.
+        self.prefix_entry = ctk.CTkEntry(row, width=90, placeholder_text="e.g. c0de")
+        self.prefix_entry.pack(side="left", padx=(8, 20))
+        ctk.CTkLabel(row, text="Copies of each file").pack(side="left")
+        ctk.CTkOptionMenu(row, values=COPY_CHOICES, variable=self.copies, width=70).pack(
+            side="left", padx=(8, 0)
+        )
+        self.report_button = self._secondary_button(row, "Save report…", self._save_report)
+        self.report_button.pack(side="right")
+        self.duplicates_button = self._secondary_button(row, "Find duplicates", self.find_duplicates)
+        self.duplicates_button.pack(side="right", padx=8)
+
+    def _secondary_button(self, parent: tk.Misc, text: str, command: Callable[[], None]) -> ctk.CTkButton:
+        """An outlined button, for everything except the main action."""
+        return ctk.CTkButton(
+            parent,
+            text=text,
+            width=110,
+            fg_color="transparent",
+            border_width=1,
+            text_color=("gray10", "gray90"),
+            hover_color=("gray80", "gray30"),
+            command=command,
+        )
+
     def _build_table(self) -> None:
         frame = ctk.CTkFrame(self, corner_radius=12)
         frame.pack(fill="both", expand=True, padx=20, pady=4)
@@ -146,13 +193,14 @@ class App(*_BASES):
         self.table = ttk.Treeview(frame, columns=columns, show="headings", selectmode="extended")
         for column, title, width, stretch in (
             ("file", "File", 260, True),
-            ("status", "Status", 80, False),
+            ("status", "Status", 110, False),
             ("old", "MD5 before", 260, False),
             ("new", "MD5 after", 260, False),
         ):
             self.table.heading(column, text=title, anchor="w")
             self.table.column(column, width=width, minwidth=60, stretch=stretch, anchor="w")
         self.table.tag_configure(STATUS_ERROR, foreground="#e5534b")
+        self.table.tag_configure(TAG_DUPLICATE, foreground="#c98a1b")
 
         scrollbar = ctk.CTkScrollbar(frame, command=self.table.yview)
         self.table.configure(yscrollcommand=scrollbar.set)
@@ -174,7 +222,7 @@ class App(*_BASES):
         footer = ctk.CTkFrame(self, fg_color="transparent")
         footer.pack(side="bottom", fill="x", padx=20, pady=(8, 16))
 
-        self.progress = ctk.CTkProgressBar(footer, width=200)
+        self.progress = ctk.CTkProgressBar(footer, width=140)
         self.progress.set(0)
         self.progress.pack(side="left")
         self.status = ctk.CTkLabel(footer, text=self._idle_text(), text_color=("gray35", "gray65"))
@@ -184,16 +232,10 @@ class App(*_BASES):
             footer, text="Change hashes", width=150, font=ctk.CTkFont(weight="bold"), command=self.start
         )
         self.start_button.pack(side="right")
-        self.clear_button = ctk.CTkButton(
-            footer,
-            text="Clear list",
-            width=100,
-            fg_color="transparent",
-            border_width=1,
-            text_color=("gray10", "gray90"),
-            command=self.clear,
-        )
-        self.clear_button.pack(side="right", padx=8)
+        self.restore_button = self._secondary_button(footer, "Restore originals", self.restore)
+        self.restore_button.pack(side="right", padx=8)
+        self.clear_button = self._secondary_button(footer, "Clear list", self.clear)
+        self.clear_button.pack(side="right")
 
     # ---------------------------------------------------------------- theming
 
@@ -248,7 +290,8 @@ class App(*_BASES):
 
     def add_paths(self, raw_paths: Iterable[str]) -> None:
         files = collect_files(raw_paths, recursive=self.recursive.get(), all_files=self.all_files.get())
-        known = {path.resolve() for path in self.paths.values()}
+        # Finished files may be added again, for example to restore them.
+        known = {path.resolve() for row, path in self.paths.items() if row not in self.results}
         added = 0
         for path in files:
             if path.resolve() in known:
@@ -261,62 +304,162 @@ class App(*_BASES):
     # -------------------------------------------------------------- processing
 
     def start(self) -> None:
-        pending = [row for row in self.paths if row not in self.results]
-        if not pending:
-            self._set_status("Nothing to do: add some images first.")
+        """Change the hash of every pending file, or stop if already running."""
+        if self.busy:
+            self.stop_requested.set()
+            self._set_status("Stopping after the current file…")
             return
-        overwrite = self.save_mode.get() == "Overwrite original"
-        if overwrite and not messagebox.askyesno(
-            "Overwrite originals?",
-            f"{len(pending)} original file(s) will be modified in place. Continue?",
-            parent=self,
-        ):
+        overwrite = self._overwrite()
+        copies = int(self.copies.get())
+        try:
+            prefix = check_prefix(self.prefix_entry.get())
+        except ValueError as exc:
+            self._set_status(f"{exc}.")
+            return
+        if overwrite and copies > 1:
+            self._set_status("Several copies only work with “Save a copy”.")
             return
 
+        # Extra copies of a file are handled as separate jobs for the same row.
+        jobs = [job for job in self._pending() for _ in range(copies)]
+        if self._confirm(jobs, overwrite):
+            self._run(jobs, lambda path: change_hash(path, overwrite=overwrite, md5_prefix=prefix))
+
+    def restore(self) -> None:
+        """Turn pending files that this app changed earlier back into the originals."""
+        overwrite = self._overwrite()
+        jobs = self._pending()
+        if self._confirm(jobs, overwrite):
+            self._run(jobs, lambda path: restore_original(path, overwrite=overwrite))
+
+    def find_duplicates(self) -> None:
+        """Mark pending files that have exactly the same contents."""
+        hashes: dict[str, Hashes] = {}
+        jobs = self._pending()
+        if self._confirm(jobs, overwrite=False):
+            self._run(jobs, hash_file, hashes, lambda: self._mark_duplicates(hashes))
+
+    def _pending(self) -> list[Job]:
+        return [(row, path) for row, path in self.paths.items() if row not in self.results]
+
+    def _overwrite(self) -> bool:
+        return self.save_mode.get() == "Overwrite original"
+
+    def _confirm(self, jobs: list[Job], overwrite: bool) -> bool:
+        if not jobs:
+            self._set_status("Nothing to do: add some images first.")
+            return False
+        return not overwrite or messagebox.askyesno(
+            "Overwrite files?", f"{len(jobs)} file(s) will be modified in place. Continue?", parent=self
+        )
+
+    def _run(
+        self,
+        jobs: list[Job],
+        action: Action,
+        hashes: dict[str, Hashes] | None = None,
+        on_finish: Callable[[], None] | None = None,
+    ) -> None:
+        """Run ``action`` for every job in the background and show the results."""
         self._set_busy(True)
         self.progress.set(0)
-        jobs = [(row, self.paths[row]) for row in pending]
-        self.worker = threading.Thread(target=self._work, args=(jobs, overwrite), daemon=True)
-        self.worker.start()
-        self.after(50, self._poll, len(jobs), 0)
+        self.stop_requested.clear()
+        threading.Thread(target=self._work, args=(jobs, action), daemon=True).start()
+        self.after(50, self._poll, len(jobs), 0, {} if hashes is None else hashes, on_finish)
 
-    def _work(self, jobs: list[tuple[str, Path]], overwrite: bool) -> None:
+    def _work(self, jobs: list[Job], action: Action) -> None:
         """Runs in a background thread so the window never freezes."""
         for row, path in jobs:
+            if self.stop_requested.is_set():
+                break
             try:
-                self.events.put(("done", row, change_hash(path, overwrite=overwrite)))
-            except (OSError, FormatError) as exc:
+                self.events.put(("ok", row, action(path)))
+            except Exception as exc:  # one bad file must not stop the rest
                 self.events.put(("error", row, str(exc)))
+        self.events.put(("end", "", None))
 
-    def _poll(self, total: int, finished: int) -> None:
+    def _poll(
+        self,
+        total: int,
+        finished: int,
+        hashes: dict[str, Hashes],
+        on_finish: Callable[[], None] | None,
+    ) -> None:
         """Apply results from the worker thread; Tk may only be touched here."""
         while True:
             try:
                 kind, row, value = self.events.get_nowait()
             except queue.Empty:
                 break
+            if kind == "end":
+                self._set_busy(False)
+                stopped = self.stop_requested.is_set() and finished < total
+                self._set_status(f"{'Stopped' if stopped else 'Finished'}: {finished} of {total}.")
+                if on_finish and not stopped:
+                    on_finish()
+                return
             finished += 1
-            name = self.paths[row].name
-            if kind == "done":
-                self.results[row] = value
-                self.table.item(
-                    row, values=(value.output.name, STATUS_DONE, value.before.md5, value.after.md5)
-                )
+            if isinstance(value, Hashes):
+                hashes[row] = value
             else:
-                self.table.item(row, values=(name, STATUS_ERROR, value, ""), tags=(STATUS_ERROR,))
+                self._show_outcome(row, value)
             self.progress.set(finished / total)
-            self._set_status(f"Processing {finished}/{total}…")
+            if not self.stop_requested.is_set():
+                self._set_status(f"Processing {finished}/{total}…")
+        self.after(50, self._poll, total, finished, hashes, on_finish)
 
-        if finished < total:
-            self.after(50, self._poll, total, finished)
+    def _show_outcome(self, row: str, value: Result | str) -> None:
+        """Show a result or an error message; extra copies get a row of their own."""
+        path = self.paths[row]
+        if row in self.results:
+            row = self.table.insert("", "end")
+            self.paths[row] = path
+        if isinstance(value, Result):
+            self.results[row] = value
+            status = STATUS_RESTORED if value.method == METHOD_RESTORED else STATUS_DONE
+            values = (value.output.name, status, value.before.md5, value.after.md5)
+            self.table.item(row, values=values, tags=())
         else:
-            self._set_busy(False)
-            self._set_status(f"Finished {total} file(s). Double-click a row to copy its new MD5.")
+            self.table.item(row, values=(path.name, STATUS_ERROR, value, ""), tags=(STATUS_ERROR,))
+
+    def _mark_duplicates(self, hashes: dict[str, Hashes]) -> None:
+        for row, value in hashes.items():
+            self.table.item(row, values=(self.paths[row].name, STATUS_PENDING, value.md5, ""), tags=())
+        groups = group_duplicates(hashes)
+        for number, group in enumerate(groups, start=1):
+            for row in group:
+                self.table.set(row, "status", f"Same #{number}")
+                self.table.item(row, tags=(TAG_DUPLICATE,))
+        if groups:
+            count = sum(len(group) for group in groups)
+            self._set_status(f"{count} files share {len(groups)} hash(es).")
+        else:
+            self._set_status("No duplicates: every file is unique.")
 
     def _set_busy(self, busy: bool) -> None:
-        state = "disabled" if busy else "normal"
-        self.start_button.configure(state=state)
-        self.clear_button.configure(state=state)
+        self.busy = busy
+        self.start_button.configure(text="Stop" if busy else "Change hashes")
+        for button in (self.clear_button, self.restore_button, self.duplicates_button, self.report_button):
+            button.configure(state="disabled" if busy else "normal")
+
+    def _save_report(self) -> None:
+        if not self.results:
+            self._set_status("Nothing to report yet: change some hashes first.")
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self,
+            title="Save report",
+            initialfile="hash-report.csv",
+            defaultextension=".csv",
+            filetypes=[("CSV", "*.csv")],
+        )
+        if path:
+            try:
+                write_csv(path, self.results.values())
+            except OSError as exc:
+                self._set_status(f"Could not save the report: {exc}")
+            else:
+                self._set_status(f"Saved {len(self.results)} result(s) to {Path(path).name}.")
 
     # ------------------------------------------------------------ row actions
 
@@ -358,7 +501,7 @@ class App(*_BASES):
             subprocess.run(["xdg-open", str(path.parent)], check=False)
 
     def _remove_selected(self) -> None:
-        if self.worker and self.worker.is_alive():
+        if self.busy:
             return
         for row in self.table.selection():
             self.table.delete(row)

@@ -6,10 +6,36 @@ import argparse
 import json
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from changeimagehash import __version__
-from changeimagehash.core import DEFAULT_SUFFIX, change_hash, collect_files
-from changeimagehash.formats import FormatError
+from changeimagehash.core import (
+    DEFAULT_SUFFIX,
+    MAX_PREFIX_LENGTH,
+    RESTORED_SUFFIX,
+    Result,
+    change_hash,
+    check_prefix,
+    collect_files,
+    group_duplicates,
+    hash_file,
+    restore_original,
+)
+from changeimagehash.report import result_to_row, write_csv
+
+
+def _prefix(text: str) -> str:
+    try:
+        return check_prefix(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _positive_int(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise ValueError
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -21,66 +47,131 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("paths", nargs="+", metavar="PATH", help="image files or folders")
+
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument(
+        "--restore", action="store_true", help="undo an earlier change and get the original bytes back"
+    )
+    action.add_argument(
+        "--find-duplicates", action="store_true", help="only list identical files; nothing is changed"
+    )
+
+    parser.add_argument(
+        "--md5-prefix",
+        type=_prefix,
+        default="",
+        metavar="HEX",
+        help=f"find an MD5 that starts with these characters (up to {MAX_PREFIX_LENGTH}), e.g. c0de",
+    )
+    parser.add_argument(
+        "-n",
+        "--copies",
+        type=_positive_int,
+        default=1,
+        metavar="N",
+        help="save N copies of each file, every one with its own hash",
+    )
     parser.add_argument(
         "--overwrite", action="store_true", help="modify the original files instead of saving copies"
     )
     parser.add_argument(
         "--suffix",
-        default=DEFAULT_SUFFIX,
-        help=f"suffix added to copies (default: {DEFAULT_SUFFIX!r})",
+        help=f"suffix added to copies (default: {DEFAULT_SUFFIX!r}, or {RESTORED_SUFFIX!r} with --restore)",
     )
     parser.add_argument("-o", "--output-dir", metavar="DIR", help="save copies into this folder")
     parser.add_argument("-r", "--recursive", action="store_true", help="include images in subfolders")
     parser.add_argument(
         "--all-files", action="store_true", help="process every file in folders, not just images"
     )
+    parser.add_argument("--report", metavar="FILE", help="save the results to a CSV file")
     parser.add_argument("--json", action="store_true", help="print results as JSON")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
 
+def _check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Reject option combinations that make no sense (exits with code 2)."""
+    if args.overwrite and args.output_dir:
+        parser.error("--overwrite and --output-dir cannot be used together")
+    if args.overwrite and args.copies > 1:
+        parser.error("--overwrite and --copies cannot be used together")
+    if args.restore and (args.copies > 1 or args.md5_prefix):
+        parser.error("--restore cannot be combined with --copies or --md5-prefix")
+    if args.find_duplicates and args.report:
+        parser.error("--find-duplicates and --report cannot be used together")
+
+
+def _find_duplicates(files: list[Path], as_json: bool) -> int:
+    hashes, failures = {}, 0
+    for path in files:
+        try:
+            hashes[path] = hash_file(path)
+        except OSError as exc:
+            failures += 1
+            print(f"error: {path}: {exc}", file=sys.stderr)
+
+    groups = group_duplicates(hashes)
+    if as_json:
+        rows = [{"md5": hashes[group[0]].md5, "files": [str(path) for path in group]} for group in groups]
+        print(json.dumps(rows, indent=2))
+    else:
+        for group in groups:
+            print(f"{hashes[group[0]].md5}  {len(group)} identical files")
+            for path in group:
+                print(f"    {path}")
+        print(f"\nDone: {len(groups)} group(s) of duplicates in {len(files)} file(s).")
+    return 1 if failures else 0
+
+
+def _print_result(result: Result) -> None:
+    print(f"{result.source} -> {result.output}  [{result.method}]")
+    print(f"    MD5     {result.before.md5} -> {result.after.md5}")
+    print(f"    SHA-256 {result.before.sha256} -> {result.after.sha256}")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI and return the exit code: 0 ok, 1 some files failed, 2 nothing to do."""
-    args = build_parser().parse_args(argv)
-    if args.overwrite and args.output_dir:
-        print("error: --overwrite and --output-dir cannot be used together", file=sys.stderr)
-        return 2
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _check_args(parser, args)
 
     files = collect_files(args.paths, recursive=args.recursive, all_files=args.all_files)
     if not files:
         print("error: no files found", file=sys.stderr)
         return 2
+    if args.find_duplicates:
+        return _find_duplicates(files, args.json)
 
-    results, failures = [], 0
+    options = {"overwrite": args.overwrite, "output_dir": args.output_dir}
+    if args.suffix is not None:
+        options["suffix"] = args.suffix
+
+    results: list[Result] = []
+    failures = 0
     for path in files:
         try:
-            result = change_hash(
-                path, overwrite=args.overwrite, suffix=args.suffix, output_dir=args.output_dir
-            )
-        except (OSError, FormatError) as exc:
+            for _ in range(args.copies):
+                if args.restore:
+                    result = restore_original(path, **options)
+                else:
+                    result = change_hash(path, md5_prefix=args.md5_prefix, **options)
+                results.append(result)
+                if not args.json:
+                    _print_result(result)
+        except (OSError, ValueError) as exc:  # includes FormatError and NotRestorableError
             failures += 1
             print(f"error: {path}: {exc}", file=sys.stderr)
-            continue
-        results.append(result)
-        if not args.json:
-            print(f"{result.source} -> {result.output}  [{result.method}]")
-            print(f"    MD5     {result.before.md5} -> {result.after.md5}")
-            print(f"    SHA-256 {result.before.sha256} -> {result.after.sha256}")
 
     if args.json:
-        payload = [
-            {
-                "source": str(r.source),
-                "output": str(r.output),
-                "method": r.method,
-                "md5_before": r.before.md5,
-                "md5_after": r.after.md5,
-                "sha256_before": r.before.sha256,
-                "sha256_after": r.after.sha256,
-            }
-            for r in results
-        ]
-        print(json.dumps(payload, indent=2))
+        print(json.dumps([result_to_row(result) for result in results], indent=2))
     else:
-        print(f"\nDone: {len(results)} changed, {failures} failed.")
+        verb = "restored" if args.restore else "changed"
+        print(f"\nDone: {len(results)} {verb}, {failures} failed.")
+
+    if args.report:
+        try:
+            write_csv(args.report, results)
+        except OSError as exc:
+            print(f"error: could not save the report: {exc}", file=sys.stderr)
+            return 1
     return 1 if failures else 0

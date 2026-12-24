@@ -38,6 +38,11 @@ Typical uses:
 - 🖱️ **Drag & drop** files or whole folders into the window
 - 📦 **Batch processing**, including subfolders
 - 🔍 **MD5 before / after** table; double-click to copy, right-click for SHA-256
+- 🎯 **Custom MD5 prefix**: get a hash that starts with `c0de`, `beef` or any other hex text
+- ↩️ **Restore originals**: undo a change and get the exact original bytes back
+- 🧬 **Many copies at once**: up to 50 unique copies of each file in one click
+- 👯 **Duplicate finder**: see which files in the list are identical
+- 📊 **CSV reports** that open in Excel
 - 🛡️ **Originals stay safe**: a `photo_unique.png` copy is saved by default
 - ✅ **Files stay valid**: data goes into proper metadata blocks where possible
 - 🖼️ PNG, JPG/JPEG/JFIF, GIF, WEBP, BMP, TIFF, or any file with "All file types"
@@ -79,8 +84,18 @@ changeimagehash-gui
 1. Drop images or folders into the window, or use **Add files… / Add folder…**.
 2. Choose **Save a copy** (default) or **Overwrite original**.
 3. Click **Change hashes**.
-4. Double-click a row to copy the new MD5. Right-click for the new SHA-256,
+4. Click **Stop** if you want to end a long run early.
+5. Double-click a row to copy the new MD5. Right-click for the new SHA-256,
    the old MD5, **Show in folder** and **Remove from list**.
+
+Optional extras:
+
+- **MD5 starts with**: up to 5 characters from `0-9` and `a-f`. Four take a
+  fraction of a second per file, five usually a few seconds.
+- **Copies of each file**: how many unique copies to save.
+- **Find duplicates**: marks identical files as `Same #1`, `Same #2`, …
+- **Restore originals**: add files changed earlier and click it to undo the change.
+- **Save report…**: exports all results to CSV.
 
 You can also drop files onto `ChangeImageHash.exe` itself to open them in the app.
 
@@ -96,6 +111,18 @@ changeimagehash ./pictures -r -o ./out
 # Modify the originals in place
 changeimagehash *.jpg --overwrite
 
+# 10 different copies, every MD5 starts with c0de
+changeimagehash photo.png -n 10 --md5-prefix c0de
+
+# Get the original file back
+changeimagehash photo_unique.png --restore
+
+# List identical files without changing anything
+changeimagehash ./pictures -r --find-duplicates
+
+# Save the results for Excel
+changeimagehash ./pictures --report hashes.csv
+
 # Machine-readable output
 changeimagehash photo.png --json
 ```
@@ -110,9 +137,14 @@ Done: 1 changed, 0 failed.
 
 | Option | Description |
 | --- | --- |
+| `--md5-prefix HEX` | Find an MD5 that starts with these characters (up to 5) |
+| `-n, --copies N` | Save `N` copies of each file, each with its own hash |
+| `--restore` | Undo an earlier change and get the original bytes back |
+| `--find-duplicates` | Only list identical files |
+| `--report FILE` | Save the results to a CSV file |
 | `--overwrite` | Modify the original files instead of saving copies |
 | `-o, --output-dir DIR` | Save copies into `DIR` |
-| `--suffix TEXT` | Suffix for copies (default `_unique`) |
+| `--suffix TEXT` | Suffix for copies (default `_unique`, or `_restored` with `--restore`) |
 | `-r, --recursive` | Include images in subfolders |
 | `--all-files` | Process every file in folders, not just images |
 | `--json` | Print results as JSON |
@@ -122,15 +154,17 @@ Exit codes: `0` success, `1` some files failed, `2` nothing to do or bad argumen
 ### As a library
 
 ```python
-from changeimagehash import change_hash
+from changeimagehash import change_hash, restore_original
 
-result = change_hash("photo.png")
+result = change_hash("photo.png", md5_prefix="c0de")
 print(result.output, result.before.md5, "->", result.after.md5)
+
+restore_original(result.output)  # writes photo_unique_restored.png
 ```
 
 ## How it works
 
-32 random hex characters are written into the file in a place that image
+A short marker with 32 hex characters that differ every time is written into the file in a place that image
 viewers skip, so the pixels never change but the bytes (and the hash) do.
 
 | Format | Where the random data goes | File stays spec-valid |
@@ -140,8 +174,20 @@ viewers skip, so the pixels never change but the bytes (and the hash) do.
 | GIF | A comment extension before the trailer (GIF87a is upgraded to 89a) | ✅ |
 | WEBP, BMP, TIFF, other | Appended after the end of the image data | Decoders ignore it |
 
+For a custom MD5 prefix the app tries different values until the hash
+matches. JPEG files then get the data appended instead of a comment, because
+that makes the search fast.
+
+The marker also stores a CRC-32 checksum of the original file. **Restore**
+removes the marker and saves the result only if the checksum matches, so a
+file that was edited or re-compressed later is refused. Files changed by
+version 1.0.0 have no such marker and cannot be restored.
+
 Every run uses new random data, so the same image processed twice gets two
 different hashes. EXIF and other metadata are kept.
+
+> **Note:** the marker is not hidden. Anyone who looks inside the file can see
+> that this app changed it, and copies of one image share the same checksum.
 
 > **Note:** this changes *cryptographic* hashes (MD5, SHA-1, SHA-256, …).
 > It does not change *perceptual* hashes (pHash, dHash) or anything that
@@ -168,8 +214,8 @@ Bump `__version__` in `src/changeimagehash/__init__.py`, update
 `CHANGELOG.md`, then push a tag:
 
 ```bash
-git tag v1.0.0
-git push origin v1.0.0
+git tag v1.1.0
+git push origin v1.1.0
 ```
 
 GitHub Actions runs the tests, builds the exe and publishes the release.
@@ -178,8 +224,9 @@ GitHub Actions runs the tests, builds the exe and publishes the release.
 
 ```text
 src/changeimagehash/
-├── formats.py   # format detection and where to hide the random bytes
-├── core.py      # change_hash(), collect_files(), hashing, safe writes
+├── formats.py   # format detection, inserting and removing the marker
+├── core.py      # change_hash(), restore_original(), prefix search, safe writes
+├── report.py    # JSON rows and CSV reports
 ├── cli.py       # command line interface
 ├── gui.py       # CustomTkinter desktop app
 └── assets/      # app icon

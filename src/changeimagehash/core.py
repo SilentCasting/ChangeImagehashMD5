@@ -4,20 +4,35 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import secrets
 import shutil
 import tempfile
-from collections.abc import Iterable
+from collections.abc import Hashable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
-from changeimagehash.formats import inject
+from changeimagehash.formats import make_payload, plan_injection, strip
+
+Key = TypeVar("Key", bound=Hashable)
 
 # Extensions picked up when scanning folders (unless "all files" is enabled).
 IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".jfif", ".gif", ".webp", ".bmp", ".tif", ".tiff"})
 
 # Added to the file name when saving a copy: photo.png -> photo_unique.png
 DEFAULT_SUFFIX = "_unique"
+RESTORED_SUFFIX = "_restored"
+
+# Shown as the method of a restored file.
+METHOD_RESTORED = "Restored original"
+
+# Every extra character makes the MD5 prefix search 16 times slower.
+MAX_PREFIX_LENGTH = 5
+
+
+class NotRestorableError(ValueError):
+    """Raised when a file holds no intact marker to restore the original from."""
 
 
 @dataclass(frozen=True)
@@ -43,9 +58,37 @@ class Result:
     after: Hashes
 
 
-def make_payload() -> bytes:
-    """Return 32 random hex characters; enough to make every hash unique."""
-    return secrets.token_hex(16).encode("ascii")
+def check_prefix(prefix: str) -> str:
+    """Return ``prefix`` in lower case, or raise ``ValueError`` if it is unusable."""
+    prefix = prefix.strip().lower()
+    if not re.fullmatch(rf"[0-9a-f]{{0,{MAX_PREFIX_LENGTH}}}", prefix):
+        raise ValueError(f"MD5 prefix must be up to {MAX_PREFIX_LENGTH} characters from 0-9 and a-f")
+    return prefix
+
+
+def randomize(data: bytes, md5_prefix: str = "") -> tuple[bytes, str]:
+    """Return ``(new_data, method)`` whose MD5 is new and starts with ``md5_prefix``.
+
+    A payload left by an earlier run is replaced, so files never keep growing.
+    """
+    prefix = check_prefix(md5_prefix)
+    original = strip(data)
+    if original is None:
+        original = data
+
+    plan = plan_injection(original, short_tail=bool(prefix))
+    head_hash = hashlib.md5(plan.head)
+    # Only the nonce at the end of the payload changes between attempts.
+    marker = make_payload(original, "")
+    seed = secrets.token_hex(12)
+    counter = secrets.randbits(32)
+    while True:
+        tail = plan.build_tail(marker + f"{seed}{counter:08x}".encode("ascii"))
+        attempt = head_hash.copy()
+        attempt.update(tail)
+        if attempt.hexdigest().startswith(prefix):
+            return plan.head + tail, plan.method
+        counter = (counter + 1) % 2**32
 
 
 def output_path_for(source: Path, suffix: str = DEFAULT_SUFFIX, output_dir: Path | None = None) -> Path:
@@ -73,30 +116,71 @@ def _write_atomic(target: Path, data: bytes, mode_from: Path) -> None:
         raise
 
 
+def _save(
+    source: Path,
+    data: bytes,
+    new_data: bytes,
+    method: str,
+    overwrite: bool,
+    suffix: str,
+    output_dir: str | os.PathLike[str] | None,
+) -> Result:
+    if overwrite:
+        target = source
+    else:
+        target = output_path_for(source, suffix, Path(output_dir) if output_dir else None)
+    _write_atomic(target, new_data, mode_from=source)
+    return Result(source, target, method, Hashes.of(data), Hashes.of(new_data))
+
+
 def change_hash(
     source: str | os.PathLike[str],
     *,
     overwrite: bool = False,
     suffix: str = DEFAULT_SUFFIX,
     output_dir: str | os.PathLike[str] | None = None,
+    md5_prefix: str = "",
 ) -> Result:
     """Give ``source`` a new MD5/SHA-256 hash without changing how it looks.
 
     By default the original is left untouched and a copy is written next to
     it (or into ``output_dir``). With ``overwrite=True`` the original file is
-    replaced instead.
+    replaced instead. ``md5_prefix`` asks for an MD5 that starts with those
+    characters, for example ``"c0de"``.
     """
     source = Path(source)
     data = source.read_bytes()
-    new_data, method = inject(data, make_payload())
+    new_data, method = randomize(data, md5_prefix)
+    return _save(source, data, new_data, method, overwrite, suffix, output_dir)
 
-    if overwrite:
-        target = source
-    else:
-        target = output_path_for(source, suffix, Path(output_dir) if output_dir else None)
-    _write_atomic(target, new_data, mode_from=source)
 
-    return Result(source, target, method, Hashes.of(data), Hashes.of(new_data))
+def restore_original(
+    source: str | os.PathLike[str],
+    *,
+    overwrite: bool = False,
+    suffix: str = RESTORED_SUFFIX,
+    output_dir: str | os.PathLike[str] | None = None,
+) -> Result:
+    """Undo ``change_hash``: write back the exact original bytes and hash."""
+    source = Path(source)
+    data = source.read_bytes()
+    original = strip(data)
+    if original is None:
+        raise NotRestorableError("not changed by version 1.1+ of this app, or edited since")
+    return _save(source, data, original, METHOD_RESTORED, overwrite, suffix, output_dir)
+
+
+def hash_file(path: str | os.PathLike[str]) -> Hashes:
+    """Return the current hashes of a file."""
+    return Hashes.of(Path(path).read_bytes())
+
+
+def group_duplicates(hashes: Mapping[Key, Hashes]) -> list[list[Key]]:
+    """Group keys whose files have identical contents; unique files are left out."""
+    groups: dict[str, list[Key]] = {}
+    for key, value in hashes.items():
+        groups.setdefault(value.sha256, []).append(key)
+    return [group for group in groups.values() if len(group) > 1]
 
 
 def collect_files(

@@ -7,7 +7,13 @@ import pytest
 from conftest import make_image
 from PIL import Image, ImageChops
 
-from changeimagehash.core import change_hash, collect_files, output_path_for
+from changeimagehash.core import (
+    NotRestorableError,
+    change_hash,
+    collect_files,
+    output_path_for,
+    restore_original,
+)
 from changeimagehash.formats import (
     METHOD_APPEND,
     METHOD_GIF,
@@ -65,6 +71,40 @@ def test_every_run_gives_a_different_hash(tmp_path: Path) -> None:
     assert len(hashes) == 5
 
 
+def test_md5_prefix_keeps_pixels_and_can_be_restored(image_file: Path) -> None:
+    result = change_hash(image_file, md5_prefix="C0D")
+
+    assert md5(result.output).startswith("c0d")
+    with Image.open(image_file) as before, Image.open(result.output) as after:
+        assert ImageChops.difference(before.convert("RGB"), after.convert("RGB")).getbbox() is None
+    assert restore_original(result.output).output.read_bytes() == image_file.read_bytes()
+
+
+def test_restore_after_several_changes(image_file: Path) -> None:
+    original = image_file.read_bytes()
+    first = change_hash(image_file, overwrite=True)
+    size = image_file.stat().st_size
+    second = change_hash(image_file, overwrite=True)
+
+    assert first.after != second.after
+    assert image_file.stat().st_size == size, "the old payload is replaced, not stacked"
+
+    result = restore_original(image_file, overwrite=True)
+    assert image_file.read_bytes() == original
+    assert result.after == first.before
+
+
+def test_restore_refuses_edited_files(image_file: Path) -> None:
+    change_hash(image_file, overwrite=True)
+    data = bytearray(image_file.read_bytes())
+    data[len(data) // 4] ^= 0xFF
+    image_file.write_bytes(data)
+
+    with pytest.raises(NotRestorableError):
+        restore_original(image_file)
+    assert list(image_file.parent.iterdir()) == [image_file]
+
+
 def test_output_dir_and_name_collisions(tmp_path: Path) -> None:
     image = make_image(tmp_path / "a.png")
     out = tmp_path / "out"
@@ -106,7 +146,7 @@ def test_jpeg_comment_goes_after_exif(tmp_path: Path) -> None:
 
     with Image.open(result.output) as reopened:
         assert reopened.getexif()[0x010F] == "TestCamera"
-        assert len(reopened.info["comment"]) == 32  # our random hex payload
+        assert reopened.info["comment"].startswith(b"CIH:")
 
 
 def test_gif87a_is_upgraded_to_89a() -> None:

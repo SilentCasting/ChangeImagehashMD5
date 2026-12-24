@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.1.0] - 2026-12-24
+
+### Added
+- Custom MD5 prefix: get a hash that starts with up to 5 characters of your
+  choice (`--md5-prefix`).
+- Restore originals: undo a change and get the exact original bytes back,
+  verified with a checksum (`--restore`).
+- Several unique copies of each file in one run (`--copies`).
+- Duplicate finder (`--find-duplicates`).
+- CSV reports (`--report`).
+- A Stop button for long runs in the app.
+
+### Changed
+- Changing a file again replaces the earlier marker, so files no longer grow.
+- Files that are already finished can be added to the list again.
+
 ## [1.0.0] - 2026-10-12
 
 Complete rewrite of the original 2022 script into a full app.

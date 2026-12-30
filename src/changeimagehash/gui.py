@@ -22,6 +22,7 @@ from changeimagehash.core import (
     Result,
     change_hash,
     check_prefix,
+    clean_metadata,
     collect_files,
     group_duplicates,
     hash_file,
@@ -42,12 +43,14 @@ TABLE_COLORS = {
     "Dark": ("#24272b", "#e6e6e6", "#1f538d", "#2f3338"),
 }
 STATUS_PENDING, STATUS_DONE, STATUS_RESTORED, STATUS_ERROR = "Pending", "Done", "Restored", "Error"
+STATUS_CLEANED, STATUS_NO_METADATA = "Cleaned", "No metadata"
 TAG_DUPLICATE = "duplicate"
 COPY_CHOICES = ["1", "2", "3", "5", "10", "25", "50"]
 
-# A job turns one file into a Result (change, restore) or just its Hashes (duplicate search).
+# A job turns one file into a Result (change, restore, clean), just its Hashes
+# (duplicate search), or None if there was nothing to clean.
 Job = tuple[str, Path]
-Action = Callable[[Path], "Result | Hashes"]
+Action = Callable[[Path], "Result | Hashes | None"]
 
 # Mixing in DnDWrapper gives the CTk window the drop_target_register() API.
 _BASES = (ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,)
@@ -157,6 +160,8 @@ class App(*_BASES):
             side="left", padx=(20, 0)
         )
         ctk.CTkCheckBox(row, text="All file types", variable=self.all_files).pack(side="left", padx=(16, 0))
+        self.clean_button = self._secondary_button(row, "Remove metadata", self.clean)
+        self.clean_button.pack(side="right")
 
         row = ctk.CTkFrame(self, fg_color="transparent")
         row.pack(fill="x", padx=20, pady=(0, 8))
@@ -220,6 +225,7 @@ class App(*_BASES):
         self.menu.add_command(label="Remove from list", command=self._remove_selected)
         self.table.bind("<Button-3>", self._open_menu)
         self.table.bind("<Double-1>", lambda _e: self._copy("new_md5"))
+        self.table.bind("<<TreeviewSelect>>", self._show_details)
         self.table.bind("<Delete>", lambda _e: self._remove_selected())
 
     def _build_footer(self) -> None:
@@ -340,6 +346,13 @@ class App(*_BASES):
         if self._confirm(jobs, overwrite):
             self._run(jobs, lambda path: restore_original(path, overwrite=overwrite))
 
+    def clean(self) -> None:
+        """Remove metadata such as EXIF, GPS and comments from pending files."""
+        overwrite = self._overwrite()
+        jobs = self._pending()
+        if self._confirm(jobs, overwrite, restorable=False):
+            self._run(jobs, lambda path: clean_metadata(path, overwrite=overwrite))
+
     def find_duplicates(self) -> None:
         """Mark pending files that have exactly the same contents."""
         hashes: dict[str, Hashes] = {}
@@ -359,7 +372,7 @@ class App(*_BASES):
             return False
         question = f"{len(jobs)} file(s) will be modified in place. Continue?"
         if not restorable:
-            question = f"Without a marker this cannot be undone.\n\n{question}"
+            question = f"This cannot be undone.\n\n{question}"
         return not overwrite or messagebox.askyesno("Overwrite files?", question, parent=self)
 
     def _run(
@@ -417,7 +430,7 @@ class App(*_BASES):
                 self._set_status(f"Processing {finished}/{total}…")
         self.after(50, self._poll, total, finished, hashes, on_finish)
 
-    def _show_outcome(self, row: str, value: Result | str) -> None:
+    def _show_outcome(self, row: str, value: Result | str | None) -> None:
         """Show a result or an error message; extra copies get a row of their own."""
         path = self.paths[row]
         if row in self.results:
@@ -425,9 +438,15 @@ class App(*_BASES):
             self.paths[row] = path
         if isinstance(value, Result):
             self.results[row] = value
-            status = STATUS_RESTORED if value.method == METHOD_RESTORED else STATUS_DONE
+            status = STATUS_DONE
+            if value.method == METHOD_RESTORED:
+                status = STATUS_RESTORED
+            elif value.method.startswith("Removed:"):
+                status = STATUS_CLEANED
             values = (value.output.name, status, value.before.md5, value.after.md5)
             self.table.item(row, values=values, tags=())
+        elif value is None:
+            self.table.item(row, values=(path.name, STATUS_NO_METADATA, "", ""), tags=())
         else:
             self.table.item(row, values=(path.name, STATUS_ERROR, value, ""), tags=(STATUS_ERROR,))
 
@@ -448,7 +467,13 @@ class App(*_BASES):
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
         self.start_button.configure(text="Stop" if busy else "Change hashes")
-        for button in (self.clear_button, self.restore_button, self.duplicates_button, self.report_button):
+        for button in (
+            self.clear_button,
+            self.restore_button,
+            self.clean_button,
+            self.duplicates_button,
+            self.report_button,
+        ):
             button.configure(state="disabled" if busy else "normal")
 
     def _save_report(self) -> None:
@@ -478,6 +503,12 @@ class App(*_BASES):
             if row not in self.table.selection():
                 self.table.selection_set(row)
             self.menu.tk_popup(event.x_root, event.y_root)
+
+    def _show_details(self, _event: tk.Event) -> None:
+        """Show how the selected file was changed, for example which metadata was removed."""
+        selection = self.table.selection()
+        if not self.busy and len(selection) == 1 and selection[0] in self.results:
+            self._set_status(self.results[selection[0]].method)
 
     def _copy(self, field: str) -> None:
         values = []

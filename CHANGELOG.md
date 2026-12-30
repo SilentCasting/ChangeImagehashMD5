@@ -1,5 +1,13 @@
 # Changelog
 
+## [1.3.0] - 2026-12-30
+
+### Added
+- Remove metadata (`--strip-metadata`): EXIF, GPS, XMP, IPTC, comments, text
+  fields and thumbnails, without re-encoding the image. The colour profile,
+  resolution and orientation are kept.
+- Selecting a finished row in the app shows how the file was changed.
+
 ## [1.2.0] - 2026-12-24
 
 ### Added

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TypeVar
 
 from changeimagehash.formats import make_payload, plan_injection, strip
+from changeimagehash.metadata import remove_metadata
 
 Key = TypeVar("Key", bound=Hashable)
 
@@ -23,6 +24,7 @@ IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".jfif", ".gif", ".webp",
 # Added to the file name when saving a copy: photo.png -> photo_unique.png
 DEFAULT_SUFFIX = "_unique"
 RESTORED_SUFFIX = "_restored"
+CLEAN_SUFFIX = "_clean"
 
 # Shown as the method of a restored file.
 METHOD_RESTORED = "Restored original"
@@ -171,6 +173,27 @@ def restore_original(
     if original is None:
         raise NotRestorableError("no marker found, or the file was edited since")
     return _save(source, data, original, METHOD_RESTORED, overwrite, suffix, output_dir)
+
+
+def clean_metadata(
+    source: str | os.PathLike[str],
+    *,
+    overwrite: bool = False,
+    suffix: str = CLEAN_SUFFIX,
+    output_dir: str | os.PathLike[str] | None = None,
+) -> Result | None:
+    """Remove EXIF, GPS, XMP, IPTC, comments and similar data; pixels are not touched.
+
+    Returns ``None`` and writes nothing if the image has no metadata. The
+    colour profile, resolution and orientation are kept.
+    """
+    source = Path(source)
+    data = source.read_bytes()
+    new_data, removed = remove_metadata(data)
+    if not removed:
+        return None
+    method = f"Removed: {', '.join(removed)}"
+    return _save(source, data, new_data, method, overwrite, suffix, output_dir)
 
 
 def hash_file(path: str | os.PathLike[str]) -> Hashes:

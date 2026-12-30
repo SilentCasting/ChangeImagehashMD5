@@ -10,12 +10,14 @@ from pathlib import Path
 
 from changeimagehash import __version__
 from changeimagehash.core import (
+    CLEAN_SUFFIX,
     DEFAULT_SUFFIX,
     MAX_PREFIX_LENGTH,
     RESTORED_SUFFIX,
     Result,
     change_hash,
     check_prefix,
+    clean_metadata,
     collect_files,
     group_duplicates,
     hash_file,
@@ -53,6 +55,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--restore", action="store_true", help="undo an earlier change and get the original bytes back"
     )
     action.add_argument(
+        "--strip-metadata",
+        action="store_true",
+        help="remove EXIF, GPS, XMP, IPTC and comments instead of changing the hash",
+    )
+    action.add_argument(
         "--find-duplicates", action="store_true", help="only list identical files; nothing is changed"
     )
 
@@ -81,7 +88,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--suffix",
-        help=f"suffix added to copies (default: {DEFAULT_SUFFIX!r}, or {RESTORED_SUFFIX!r} with --restore)",
+        help=f"suffix added to copies (default: {DEFAULT_SUFFIX!r}, "
+        f"{RESTORED_SUFFIX!r} with --restore, {CLEAN_SUFFIX!r} with --strip-metadata)",
     )
     parser.add_argument("-o", "--output-dir", metavar="DIR", help="save copies into this folder")
     parser.add_argument("-r", "--recursive", action="store_true", help="include images in subfolders")
@@ -100,8 +108,9 @@ def _check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
         parser.error("--overwrite and --output-dir cannot be used together")
     if args.overwrite and args.copies > 1:
         parser.error("--overwrite and --copies cannot be used together")
-    if args.restore and (args.copies > 1 or args.md5_prefix or args.no_marker):
-        parser.error("--restore cannot be combined with --copies, --md5-prefix or --no-marker")
+    if (args.restore or args.strip_metadata) and (args.copies > 1 or args.md5_prefix or args.no_marker):
+        action = "--restore" if args.restore else "--strip-metadata"
+        parser.error(f"{action} cannot be combined with --copies, --md5-prefix or --no-marker")
     if args.find_duplicates and args.report:
         parser.error("--find-duplicates and --report cannot be used together")
 
@@ -152,12 +161,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         options["suffix"] = args.suffix
 
     results: list[Result] = []
-    failures = 0
+    failures = skipped = 0
     for path in files:
         try:
             for _ in range(args.copies):
                 if args.restore:
                     result = restore_original(path, **options)
+                elif args.strip_metadata:
+                    result = clean_metadata(path, **options)
+                    if result is None:
+                        skipped += 1
+                        if not args.json:
+                            print(f"{path}: no metadata found, skipped")
+                        continue
                 else:
                     result = change_hash(
                         path, md5_prefix=args.md5_prefix, marker=not args.no_marker, **options
@@ -172,8 +188,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.json:
         print(json.dumps([result_to_row(result) for result in results], indent=2))
     else:
-        verb = "restored" if args.restore else "changed"
-        print(f"\nDone: {len(results)} {verb}, {failures} failed.")
+        verb = "restored" if args.restore else "cleaned" if args.strip_metadata else "changed"
+        no_metadata = f" {skipped} without metadata," if skipped else ""
+        print(f"\nDone: {len(results)} {verb},{no_metadata} {failures} failed.")
 
     if args.report:
         try:

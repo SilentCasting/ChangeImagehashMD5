@@ -38,6 +38,7 @@ Typical uses:
 - 🖱️ **Drag & drop** files or whole folders into the window
 - 📦 **Batch processing**, including subfolders
 - 🔍 **MD5 before / after** table; double-click to copy, right-click for SHA-256
+- 🧹 **Remove metadata**: GPS, camera, author, editing history, comments and more, without re-encoding
 - 🎯 **Custom MD5 prefix**: get a hash that starts with `c0de`, `beef` or any other hex text
 - ↩️ **Restore originals**: undo a change and get the exact original bytes back
 - 👻 **No-marker mode**: leave out the app's marker if you don't need to restore
@@ -97,6 +98,8 @@ Optional extras:
 - **No marker**: adds only random text, without the app's name or a checksum.
   Such files cannot be restored, so keep the originals.
 - **Find duplicates**: marks identical files as `Same #1`, `Same #2`, …
+- **Remove metadata**: saves a `photo_clean.jpg` copy without metadata. Select a
+  finished row to see what was removed. Files without metadata are skipped.
 - **Restore originals**: add files changed earlier and click it to undo the change.
 - **Save report…**: exports all results to CSV.
 
@@ -119,6 +122,9 @@ changeimagehash photo.png -n 10 --md5-prefix c0de
 
 # Get the original file back
 changeimagehash photo_unique.png --restore
+
+# Remove GPS, camera data, comments, ... and save photo_clean.jpg
+changeimagehash photo.jpg --strip-metadata
 
 # List identical files without changing anything
 changeimagehash ./pictures -r --find-duplicates
@@ -144,11 +150,12 @@ Done: 1 changed, 0 failed.
 | `-n, --copies N` | Save `N` copies of each file, each with its own hash |
 | `--no-marker` | Leave out the app's marker; such files cannot be restored |
 | `--restore` | Undo an earlier change and get the original bytes back |
+| `--strip-metadata` | Remove metadata instead of changing the hash |
 | `--find-duplicates` | Only list identical files |
 | `--report FILE` | Save the results to a CSV file |
 | `--overwrite` | Modify the original files instead of saving copies |
 | `-o, --output-dir DIR` | Save copies into `DIR` |
-| `--suffix TEXT` | Suffix for copies (default `_unique`, or `_restored` with `--restore`) |
+| `--suffix TEXT` | Suffix for copies (default `_unique`, `_restored` with `--restore`, `_clean` with `--strip-metadata`) |
 | `-r, --recursive` | Include images in subfolders |
 | `--all-files` | Process every file in folders, not just images |
 | `--json` | Print results as JSON |
@@ -198,6 +205,28 @@ different hashes. EXIF and other metadata are kept.
 > It does not change *perceptual* hashes (pHash, dHash) or anything that
 > compares the picture itself, because the picture is identical by design.
 
+## Removing metadata
+
+| Format | What is removed |
+| --- | --- |
+| JPEG | EXIF with GPS and thumbnail, XMP, IPTC, Photoshop data, Content Credentials, comments, data after the image |
+| PNG | EXIF, text chunks (including AI prompts), XMP, date, Content Credentials, data after the image |
+| WEBP | EXIF, XMP, Content Credentials, data after the image |
+| GIF | Comments, XMP, data after the image |
+| TIFF | EXIF, GPS, map location, XMP, IPTC, Photoshop data, text fields such as author and software |
+| BMP | BMP has no metadata; only the marker of this app is removed |
+
+The image is never re-encoded, so the pixels stay identical. The colour
+profile, resolution (DPI), animation settings and orientation are kept,
+because they affect how the image looks or prints.
+
+- Removed metadata **cannot be restored**, so keep the originals.
+- Extra images hidden inside a photo, such as the HDR layer or depth map of
+  some phones, are removed too. The main photo does not change.
+- Anything visible in the picture, invisible watermarks in the pixels and the
+  file name are not metadata and stay as they are.
+- Damaged or cut-off files are refused instead of being changed.
+
 ## Development
 
 ```bash
@@ -231,6 +260,7 @@ GitHub Actions runs the tests, builds the exe and publishes the release.
 src/changeimagehash/
 ├── formats.py   # format detection, inserting and removing the marker
 ├── core.py      # change_hash(), restore_original(), prefix search, safe writes
+├── metadata.py  # removing metadata, format by format
 ├── report.py    # JSON rows and CSV reports
 ├── cli.py       # command line interface
 ├── gui.py       # CustomTkinter desktop app

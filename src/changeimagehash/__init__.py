@@ -10,8 +10,9 @@ from changeimagehash.core import (
     read_metadata,
     restore_original,
 )
+from changeimagehash.inspection import inspect_image
 
-__version__ = "1.4.0"
+__version__ = "1.5.0"
 
 __all__ = [
     "Hashes",
@@ -21,6 +22,7 @@ __all__ = [
     "clean_metadata",
     "collect_files",
     "edit_metadata",
+    "inspect_image",
     "read_metadata",
     "restore_original",
 ]

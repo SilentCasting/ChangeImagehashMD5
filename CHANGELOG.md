@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.5.0] - 2026-12-31
+
+### Added
+- Inspect images for signs of AI generation, editing and messengers, with a
+  strength for every sign (`--inspect`). Files are not changed or uploaded.
+
 ## [1.4.0] - 2026-12-31
 
 ### Added

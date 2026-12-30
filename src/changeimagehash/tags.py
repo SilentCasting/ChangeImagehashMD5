@@ -132,7 +132,7 @@ def check_values(values: Mapping[str, str]) -> dict[str, str]:
 
 def read_tags(data: bytes) -> dict[str, str]:
     """Return the fields that have a value."""
-    container = _open(data)
+    container = open_container(data)
     found = dict(container.legacy)
     if container.exif:
         found.update(_read_exif(container.exif))
@@ -148,12 +148,13 @@ def write_tags(data: bytes, values: Mapping[str, str]) -> bytes:
         raise ValueError("no metadata values given")
     # The hash marker describes the file before this change, so it has to go.
     original = strip(data)
-    container = _open(data if original is None else original)
+    container = open_container(data if original is None else original)
     exif = _write_exif(container.exif, values) if container.has_exif else None
     return container.rebuild(exif, _write_xmp(container.xmp, values), values)
 
 
-def _open(data: bytes) -> _Container:
+def open_container(data: bytes) -> _Container:
+    """Find the metadata blocks of an image."""
     openers = {"jpeg": _open_jpeg, "png": _open_png, "webp": _open_webp, "gif": _open_gif, "tiff": _open_tiff}
     kind = detect_format(data)
     if kind not in openers:
@@ -167,7 +168,8 @@ def _open(data: bytes) -> _Container:
 # ------------------------------------------------------------------------ XMP
 
 
-def _parse_xmp(packet: bytes) -> ET.Element:
+def parse_xmp(packet: bytes) -> ET.Element:
+    """Parse an XMP packet; raises ``FormatError`` if it is damaged."""
     if b"<!DOCTYPE" in packet or b"<!ENTITY" in packet:
         raise FormatError("the existing XMP metadata is not valid, remove the metadata first")
     try:
@@ -193,7 +195,7 @@ def _descriptions(root: ET.Element) -> list[ET.Element]:
 
 def _read_xmp(packet: bytes) -> dict[str, str]:
     try:
-        descriptions = _descriptions(_parse_xmp(packet))
+        descriptions = _descriptions(parse_xmp(packet))
     except FormatError:
         return {}  # nothing readable; writing reports the problem
     found = {}
@@ -217,7 +219,7 @@ def _write_xmp(packet: bytes | None, values: Mapping[str, str]) -> bytes:
     for prefix, uri in NAMESPACES.items():
         ET.register_namespace(prefix, uri)
     if packet:
-        root = _parse_xmp(packet)
+        root = parse_xmp(packet)
     else:
         root = ET.Element("{adobe:ns:meta/}xmpmeta")
         ET.SubElement(root, NS_RDF + "RDF")
@@ -477,9 +479,9 @@ def _open_png(data: bytes) -> _Container:
         if kind == b"eXIf":
             exif = body
         elif kind == b"iTXt" and keyword == XMP_PNG_KEYWORD:
-            xmp = _png_text(kind, rest)
+            xmp = png_text(kind, rest)
         else:
-            text = _png_text(kind, rest) if name and name != "date" else None
+            text = png_text(kind, rest) if name and name != "date" else None
             if text:
                 legacy[name] = text.decode("utf-8", "replace").strip()
             chunks.append((name, data[start:stop]))
@@ -500,7 +502,7 @@ def _png_chunk(kind: bytes, body: bytes) -> bytes:
     return struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
 
 
-def _png_text(kind: bytes, rest: bytes) -> bytes | None:
+def png_text(kind: bytes, rest: bytes) -> bytes | None:
     """Return the text of a chunk as UTF-8; ``rest`` is what follows the keyword."""
     compressed = kind == b"zTXt"
     if kind == b"iTXt":

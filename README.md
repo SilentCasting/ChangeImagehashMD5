@@ -40,6 +40,7 @@ Typical uses:
 - 🔍 **MD5 before / after** table; double-click to copy, right-click for SHA-256
 - 🧹 **Remove metadata**: GPS, camera, author, editing history, comments and more, without re-encoding
 - 🏷️ **Edit metadata**: title, description, author, copyright, keywords and date, for one or many files
+- 🔍 **Inspect**: looks for signs of AI generation, editing (Photoshop and others) and messengers
 - 🎯 **Custom MD5 prefix**: get a hash that starts with `c0de`, `beef` or any other hex text
 - ↩️ **Restore originals**: undo a change and get the exact original bytes back
 - 👻 **No-marker mode**: leave out the app's marker if you don't need to restore
@@ -99,6 +100,7 @@ Optional extras:
 - **No marker**: adds only random text, without the app's name or a checksum.
   Such files cannot be restored, so keep the originals.
 - **Find duplicates**: marks identical files as `Same #1`, `Same #2`, …
+- **Inspect**: shows signs of AI, editing and messengers without changing the files.
 - **Edit metadata…**: shows the current values and saves a `photo_edited.jpg` copy
   with your changes. Empty fields keep their current value.
 - **Remove metadata**: saves a `photo_clean.jpg` copy without metadata. Select a
@@ -133,6 +135,9 @@ changeimagehash photo.jpg --strip-metadata
 changeimagehash photo.jpg --show-meta
 changeimagehash photo.jpg --set-meta author="Your Name" --set-meta keywords="sea, sunset"
 
+# Look for signs of AI, editing and messengers
+changeimagehash photo.jpg --inspect
+
 # List identical files without changing anything
 changeimagehash ./pictures -r --find-duplicates
 
@@ -159,6 +164,7 @@ Done: 1 changed, 0 failed.
 | `--restore` | Undo an earlier change and get the original bytes back |
 | `--strip-metadata` | Remove metadata instead of changing the hash |
 | `--set-meta FIELD=VALUE` | Set a metadata field; can be repeated |
+| `--inspect` | Only look for signs of AI generation, editing and messengers |
 | `--show-meta` | Only show the metadata fields |
 | `--find-duplicates` | Only list identical files |
 | `--report FILE` | Save the results to a CSV file |
@@ -250,6 +256,24 @@ commas) and `date` (`2026-12-31` or `2026-12-31 18:30`). Any language works.
 - To empty a field, use **Remove metadata** and then set the others again.
 - **Restore originals** cannot undo an edit, so keep the originals.
 
+## Inspecting images
+
+The check reads the file name, metadata and file structure. It does not analyse
+the picture itself, and nothing is uploaded.
+
+| Question | What it looks for |
+| --- | --- |
+| AI-generated? | Content Credentials (C2PA) and XMP labels, Stable Diffusion, ComfyUI, NovelAI and InvokeAI settings, names of AI tools, AIGC labels |
+| Edited? | Names of editors such as Photoshop, Lightroom or GIMP, XMP history, "Save for Web", Photoshop layers |
+| Messenger? | The Facebook and Instagram mark, file names typical for Telegram, WhatsApp, Signal, Viber, Messenger and WeChat, typical sizes without metadata |
+
+Every sign is `strong` (a mark that says so directly), `possible` or `weak`.
+
+**These are clues, not proof.** Metadata can be faked, and messengers, websites
+and screenshots usually remove it, so "no signs found" does not mean that an image
+is original or not made by AI. Signatures of Content Credentials are not verified,
+and invisible watermarks such as SynthID cannot be detected.
+
 ## Development
 
 ```bash
@@ -284,6 +308,7 @@ src/changeimagehash/
 ├── formats.py   # format detection, inserting and removing the marker
 ├── core.py      # change_hash(), restore_original(), prefix search, safe writes
 ├── metadata.py  # removing metadata, format by format
+├── inspection.py # signs of AI, editing and messengers
 ├── tags.py      # reading and editing metadata fields
 ├── report.py    # JSON rows and CSV reports
 ├── cli.py       # command line interface

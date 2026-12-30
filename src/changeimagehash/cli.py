@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import textwrap
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -26,6 +27,7 @@ from changeimagehash.core import (
     read_metadata,
     restore_original,
 )
+from changeimagehash.inspection import inspect_image
 from changeimagehash.report import result_to_row, write_csv
 from changeimagehash.tags import FIELDS, check_values
 
@@ -80,6 +82,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=_field,
         metavar="FIELD=VALUE",
         help=f"set a metadata field, can be repeated; fields: {', '.join(FIELDS)}",
+    )
+    action.add_argument(
+        "--inspect",
+        action="store_true",
+        help="only look for signs of AI generation, editing and messengers",
     )
     action.add_argument("--show-meta", action="store_true", help="only show these metadata fields")
     action.add_argument(
@@ -137,11 +144,12 @@ def _check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
         "--strip-metadata": args.strip_metadata,
         "--set-meta": args.set_meta,
         "--show-meta": args.show_meta,
+        "--inspect": args.inspect,
     }
     action = next((name for name, used in others.items() if used), None)
     if action and (args.copies > 1 or args.md5_prefix or args.no_marker):
         parser.error(f"{action} cannot be combined with --copies, --md5-prefix or --no-marker")
-    if (args.find_duplicates or args.show_meta) and args.report:
+    if (args.find_duplicates or args.show_meta or args.inspect) and args.report:
         parser.error("--report only works with actions that change files")
 
 
@@ -188,6 +196,26 @@ def _show_metadata(files: list[Path], as_json: bool) -> int:
     return 1 if failures else 0
 
 
+def _inspect(files: list[Path], as_json: bool) -> int:
+    rows, failures = [], 0
+    for path in files:
+        try:
+            inspection = inspect_image(path)
+        except (OSError, ValueError) as exc:
+            failures += 1
+            print(f"error: {path}: {exc}", file=sys.stderr)
+            continue
+        rows.append({"file": str(path), **inspection.to_dict()})
+        if not as_json:
+            print(path)
+            print(textwrap.indent(inspection.to_text(), "    "))
+    if as_json:
+        print(json.dumps(rows, indent=2))
+    else:
+        print("\nThese are clues, not proof: metadata can be removed or faked.")
+    return 1 if failures else 0
+
+
 def _print_result(result: Result) -> None:
     print(f"{result.source} -> {result.output}  [{result.method}]")
     print(f"    MD5     {result.before.md5} -> {result.after.md5}")
@@ -210,6 +238,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     if args.find_duplicates:
         return _find_duplicates(files, args.json)
+    if args.inspect:
+        return _inspect(files, args.json)
     if args.show_meta:
         return _show_metadata(files, args.json)
 

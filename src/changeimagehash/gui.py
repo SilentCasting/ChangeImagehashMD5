@@ -31,6 +31,7 @@ from changeimagehash.core import (
     read_metadata,
     restore_original,
 )
+from changeimagehash.inspection import CATEGORIES, NO_SIGNS, Inspection, inspect_image
 from changeimagehash.report import write_csv
 from changeimagehash.tags import FIELDS, check_values
 
@@ -52,9 +53,9 @@ TAG_DUPLICATE = "duplicate"
 COPY_CHOICES = ["1", "2", "3", "5", "10", "25", "50"]
 
 # A job turns one file into a Result (change, restore, clean, edit), None if there
-# was nothing to clean, or only reads its Hashes or metadata without changing it.
+# was nothing to clean, or only reads something from it without changing it.
 Job = tuple[str, Path]
-Action = Callable[[Path], "Result | Hashes | dict[str, str] | None"]
+Action = Callable[[Path], "Result | Hashes | Inspection | dict[str, str] | None"]
 
 # Mixing in DnDWrapper gives the CTk window the drop_target_register() API.
 _BASES = (ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,)
@@ -168,6 +169,8 @@ class App(*_BASES):
         self.clean_button.pack(side="right")
         self.edit_button = self._secondary_button(row, "Edit metadata…", self.edit)
         self.edit_button.pack(side="right", padx=8)
+        self.inspect_button = self._secondary_button(row, "Inspect", self.inspect)
+        self.inspect_button.pack(side="right")
 
         row = ctk.CTkFrame(self, fg_color="transparent")
         row.pack(fill="x", padx=20, pady=(0, 8))
@@ -377,6 +380,18 @@ class App(*_BASES):
         if self._confirm(jobs, overwrite, restorable=False):
             self._run(jobs, lambda path: edit_metadata(path, values, overwrite=overwrite))
 
+    def inspect(self) -> None:
+        """Look for signs of AI, editing and messengers in pending files."""
+        found: dict[str, Inspection] = {}
+        jobs = self._pending()
+        if self._confirm(jobs, overwrite=False):
+            self._run(jobs, inspect_image, found, lambda: self._show_inspections(found))
+
+    def _show_inspections(self, found: dict[str, Inspection]) -> None:
+        # Files that cannot be inspected are already marked with an error.
+        if found:
+            InspectionWindow(self, [(self.paths[row].name, result) for row, result in found.items()])
+
     def find_duplicates(self) -> None:
         """Mark pending files that have exactly the same contents."""
         hashes: dict[str, Hashes] = {}
@@ -448,7 +463,7 @@ class App(*_BASES):
                     on_finish()
                 return
             finished += 1
-            if isinstance(value, (Hashes, dict)):
+            if isinstance(value, (Hashes, Inspection, dict)):
                 collected[row] = value
             else:
                 self._show_outcome(row, value)
@@ -501,6 +516,7 @@ class App(*_BASES):
             self.restore_button,
             self.clean_button,
             self.edit_button,
+            self.inspect_button,
             self.duplicates_button,
             self.report_button,
         ):
@@ -661,6 +677,48 @@ class MetadataDialog(ctk.CTkToplevel):
             return
         self.destroy()
         self.on_save(values)
+
+
+class InspectionWindow(ctk.CTkToplevel):
+    """Shows what was found in each file, the most interesting files first."""
+
+    def __init__(self, app: App, results: list[tuple[str, Inspection]]) -> None:
+        super().__init__(app)
+        self.title("Inspection")
+        self.geometry("720x480")
+        self.minsize(480, 300)
+        self.transient(app)
+
+        ctk.CTkLabel(
+            self,
+            text="These are clues, not proof. Metadata can be removed or faked, so\n"
+            "“no signs found” does not mean that an image is original.",
+            justify="left",
+            text_color=("gray35", "gray65"),
+        ).pack(anchor="w", padx=20, pady=(16, 8))
+        buttons = ctk.CTkFrame(self, fg_color="transparent")
+        buttons.pack(side="bottom", fill="x", padx=20, pady=(8, 16))
+        ctk.CTkButton(buttons, text="Close", width=110, command=self.destroy).pack(side="right")
+        app._secondary_button(buttons, "Copy text", self._copy).pack(side="right", padx=8)
+
+        def signs(item: tuple[str, Inspection]) -> int:
+            return sum(item[1].verdict(category) != NO_SIGNS for category in CATEGORIES)
+
+        ordered = sorted(results, key=signs, reverse=True)
+        self.text = "\n\n".join(f"{name}\n{result.to_text()}" for name, result in ordered)
+        box = ctk.CTkTextbox(self, wrap="word")
+        box.pack(fill="both", expand=True, padx=20)
+        box.tag_config("name", foreground="#3b8ed0")
+        for name, result in ordered:
+            box.insert("end", f"{name}\n", "name")
+            box.insert("end", f"{result.to_text()}\n\n")
+        box.configure(state="disabled")
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.after(100, self.focus_set)
+
+    def _copy(self) -> None:
+        self.clipboard_clear()
+        self.clipboard_append(self.text)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

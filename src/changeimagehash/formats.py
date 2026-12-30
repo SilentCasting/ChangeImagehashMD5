@@ -107,9 +107,13 @@ def _jpeg_headers_end(data: bytes) -> int:
 
     JFIF and EXIF readers expect their APP0/APP1 segment to come straight
     after the SOI marker, so the comment goes after those instead of before.
+    An MPF segment stays behind the comment: phones use it to find extra images
+    (HDR layer, depth map) by their distance from it, which must not change.
     """
     pos = 2  # skip the SOI marker (FF D8)
     while pos + 4 <= len(data) and data[pos] == 0xFF and 0xE0 <= data[pos + 1] <= 0xEF:
+        if data.startswith(b"MPF\x00", pos + 4):
+            break
         (length,) = struct.unpack(">H", data[pos + 2 : pos + 4])
         pos += 2 + length
     if pos > len(data):

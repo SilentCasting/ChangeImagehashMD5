@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.4.0] - 2026-12-31
+
+### Added
+- Edit metadata: title, description, author, copyright, keywords and date, for
+  one or many files at once (`--set-meta`, `--show-meta`).
+
+### Fixed
+- Changing the hash of phone photos with extra images (HDR layer, depth map)
+  could make those images unreachable. The main picture was never affected.
+- The command line tool no longer fails when the console cannot show a character.
+
 ## [1.3.0] - 2026-12-30
 
 ### Added

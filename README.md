@@ -39,6 +39,7 @@ Typical uses:
 - 📦 **Batch processing**, including subfolders
 - 🔍 **MD5 before / after** table; double-click to copy, right-click for SHA-256
 - 🧹 **Remove metadata**: GPS, camera, author, editing history, comments and more, without re-encoding
+- 🏷️ **Edit metadata**: title, description, author, copyright, keywords and date, for one or many files
 - 🎯 **Custom MD5 prefix**: get a hash that starts with `c0de`, `beef` or any other hex text
 - ↩️ **Restore originals**: undo a change and get the exact original bytes back
 - 👻 **No-marker mode**: leave out the app's marker if you don't need to restore
@@ -98,6 +99,8 @@ Optional extras:
 - **No marker**: adds only random text, without the app's name or a checksum.
   Such files cannot be restored, so keep the originals.
 - **Find duplicates**: marks identical files as `Same #1`, `Same #2`, …
+- **Edit metadata…**: shows the current values and saves a `photo_edited.jpg` copy
+  with your changes. Empty fields keep their current value.
 - **Remove metadata**: saves a `photo_clean.jpg` copy without metadata. Select a
   finished row to see what was removed. Files without metadata are skipped.
 - **Restore originals**: add files changed earlier and click it to undo the change.
@@ -126,6 +129,10 @@ changeimagehash photo_unique.png --restore
 # Remove GPS, camera data, comments, ... and save photo_clean.jpg
 changeimagehash photo.jpg --strip-metadata
 
+# Show and set metadata, saves photo_edited.jpg
+changeimagehash photo.jpg --show-meta
+changeimagehash photo.jpg --set-meta author="Your Name" --set-meta keywords="sea, sunset"
+
 # List identical files without changing anything
 changeimagehash ./pictures -r --find-duplicates
 
@@ -151,11 +158,13 @@ Done: 1 changed, 0 failed.
 | `--no-marker` | Leave out the app's marker; such files cannot be restored |
 | `--restore` | Undo an earlier change and get the original bytes back |
 | `--strip-metadata` | Remove metadata instead of changing the hash |
+| `--set-meta FIELD=VALUE` | Set a metadata field; can be repeated |
+| `--show-meta` | Only show the metadata fields |
 | `--find-duplicates` | Only list identical files |
 | `--report FILE` | Save the results to a CSV file |
 | `--overwrite` | Modify the original files instead of saving copies |
 | `-o, --output-dir DIR` | Save copies into `DIR` |
-| `--suffix TEXT` | Suffix for copies (default `_unique`, `_restored` with `--restore`, `_clean` with `--strip-metadata`) |
+| `--suffix TEXT` | Suffix for copies (default `_unique`, `_restored` with `--restore`, `_clean` with `--strip-metadata`, `_edited` with `--set-meta`) |
 | `-r, --recursive` | Include images in subfolders |
 | `--all-files` | Process every file in folders, not just images |
 | `--json` | Print results as JSON |
@@ -227,6 +236,20 @@ because they affect how the image looks or prints.
   file name are not metadata and stay as they are.
 - Damaged or cut-off files are refused instead of being changed.
 
+## Editing metadata
+
+Fields: `title`, `description`, `author`, `copyright`, `keywords` (separated by
+commas) and `date` (`2026-12-31` or `2026-12-31 18:30`). Any language works.
+
+- JPEG, PNG, WEBP and TIFF store the values as XMP and EXIF, so both Windows
+  Explorer and photo editors can show them. Explorer shows fewer fields for PNG.
+- GIF stores them as XMP only, which many programs do not show. BMP cannot hold
+  metadata.
+- Pixels are not touched and all other metadata is kept. Old values of changed
+  fields are removed from the file, also from IPTC in JPEG and text in PNG.
+- To empty a field, use **Remove metadata** and then set the others again.
+- **Restore originals** cannot undo an edit, so keep the originals.
+
 ## Development
 
 ```bash
@@ -261,6 +284,7 @@ src/changeimagehash/
 ├── formats.py   # format detection, inserting and removing the marker
 ├── core.py      # change_hash(), restore_original(), prefix search, safe writes
 ├── metadata.py  # removing metadata, format by format
+├── tags.py      # reading and editing metadata fields
 ├── report.py    # JSON rows and CSV reports
 ├── cli.py       # command line interface
 ├── gui.py       # CustomTkinter desktop app

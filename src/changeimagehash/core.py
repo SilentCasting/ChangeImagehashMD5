@@ -15,6 +15,7 @@ from typing import TypeVar
 
 from changeimagehash.formats import make_payload, plan_injection, strip
 from changeimagehash.metadata import remove_metadata
+from changeimagehash.tags import check_values, read_tags, write_tags
 
 Key = TypeVar("Key", bound=Hashable)
 
@@ -25,6 +26,7 @@ IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".jfif", ".gif", ".webp",
 DEFAULT_SUFFIX = "_unique"
 RESTORED_SUFFIX = "_restored"
 CLEAN_SUFFIX = "_clean"
+EDITED_SUFFIX = "_edited"
 
 # Shown as the method of a restored file.
 METHOD_RESTORED = "Restored original"
@@ -194,6 +196,30 @@ def clean_metadata(
         return None
     method = f"Removed: {', '.join(removed)}"
     return _save(source, data, new_data, method, overwrite, suffix, output_dir)
+
+
+def read_metadata(path: str | os.PathLike[str]) -> dict[str, str]:
+    """Return title, description, author, copyright, keywords and date, if they are set."""
+    return read_tags(Path(path).read_bytes())
+
+
+def edit_metadata(
+    source: str | os.PathLike[str],
+    values: Mapping[str, str],
+    *,
+    overwrite: bool = False,
+    suffix: str = EDITED_SUFFIX,
+    output_dir: str | os.PathLike[str] | None = None,
+) -> Result:
+    """Set metadata fields, for example ``{"author": "Name"}``; pixels are not touched.
+
+    Fields that are missing or empty in ``values`` keep their current value.
+    """
+    source = Path(source)
+    values = check_values(values)
+    data = source.read_bytes()
+    method = f"Edited: {', '.join(values)}"
+    return _save(source, data, write_tags(data, values), method, overwrite, suffix, output_dir)
 
 
 def hash_file(path: str | os.PathLike[str]) -> Hashes:

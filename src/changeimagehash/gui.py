@@ -11,6 +11,7 @@ import tkinter as tk
 from collections.abc import Callable, Iterable, Sequence
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
+from typing import Any
 
 import customtkinter as ctk
 
@@ -24,11 +25,14 @@ from changeimagehash.core import (
     check_prefix,
     clean_metadata,
     collect_files,
+    edit_metadata,
     group_duplicates,
     hash_file,
+    read_metadata,
     restore_original,
 )
 from changeimagehash.report import write_csv
+from changeimagehash.tags import FIELDS, check_values
 
 try:  # Drag & drop is optional: the app still works without tkinterdnd2.
     from tkinterdnd2 import DND_FILES, TkinterDnD
@@ -43,14 +47,14 @@ TABLE_COLORS = {
     "Dark": ("#24272b", "#e6e6e6", "#1f538d", "#2f3338"),
 }
 STATUS_PENDING, STATUS_DONE, STATUS_RESTORED, STATUS_ERROR = "Pending", "Done", "Restored", "Error"
-STATUS_CLEANED, STATUS_NO_METADATA = "Cleaned", "No metadata"
+STATUS_CLEANED, STATUS_NO_METADATA, STATUS_EDITED = "Cleaned", "No metadata", "Edited"
 TAG_DUPLICATE = "duplicate"
 COPY_CHOICES = ["1", "2", "3", "5", "10", "25", "50"]
 
-# A job turns one file into a Result (change, restore, clean), just its Hashes
-# (duplicate search), or None if there was nothing to clean.
+# A job turns one file into a Result (change, restore, clean, edit), None if there
+# was nothing to clean, or only reads its Hashes or metadata without changing it.
 Job = tuple[str, Path]
-Action = Callable[[Path], "Result | Hashes | None"]
+Action = Callable[[Path], "Result | Hashes | dict[str, str] | None"]
 
 # Mixing in DnDWrapper gives the CTk window the drop_target_register() API.
 _BASES = (ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,)
@@ -162,6 +166,8 @@ class App(*_BASES):
         ctk.CTkCheckBox(row, text="All file types", variable=self.all_files).pack(side="left", padx=(16, 0))
         self.clean_button = self._secondary_button(row, "Remove metadata", self.clean)
         self.clean_button.pack(side="right")
+        self.edit_button = self._secondary_button(row, "Edit metadata…", self.edit)
+        self.edit_button.pack(side="right", padx=8)
 
         row = ctk.CTkFrame(self, fg_color="transparent")
         row.pack(fill="x", padx=20, pady=(0, 8))
@@ -353,6 +359,24 @@ class App(*_BASES):
         if self._confirm(jobs, overwrite, restorable=False):
             self._run(jobs, lambda path: clean_metadata(path, overwrite=overwrite))
 
+    def edit(self) -> None:
+        """Read the metadata of pending files, then open a form to change it."""
+        found: dict[str, dict[str, str]] = {}
+        jobs = self._pending()
+        if self._confirm(jobs, overwrite=False):
+            self._run(jobs, read_metadata, found, lambda: self._open_editor(found))
+
+    def _open_editor(self, found: dict[str, dict[str, str]]) -> None:
+        # Files that cannot hold metadata are already marked with an error.
+        jobs = [(row, self.paths[row]) for row in found]
+        if jobs:
+            MetadataDialog(self, list(found.values()), lambda values: self._apply_metadata(jobs, values))
+
+    def _apply_metadata(self, jobs: list[Job], values: dict[str, str]) -> None:
+        overwrite = self._overwrite()
+        if self._confirm(jobs, overwrite, restorable=False):
+            self._run(jobs, lambda path: edit_metadata(path, values, overwrite=overwrite))
+
     def find_duplicates(self) -> None:
         """Mark pending files that have exactly the same contents."""
         hashes: dict[str, Hashes] = {}
@@ -379,15 +403,18 @@ class App(*_BASES):
         self,
         jobs: list[Job],
         action: Action,
-        hashes: dict[str, Hashes] | None = None,
+        collected: dict[str, Any] | None = None,
         on_finish: Callable[[], None] | None = None,
     ) -> None:
-        """Run ``action`` for every job in the background and show the results."""
+        """Run ``action`` for every job in the background and show the results.
+
+        Actions that only read files put what they found into ``collected``.
+        """
         self._set_busy(True)
         self.progress.set(0)
         self.stop_requested.clear()
         threading.Thread(target=self._work, args=(jobs, action), daemon=True).start()
-        self.after(50, self._poll, len(jobs), 0, {} if hashes is None else hashes, on_finish)
+        self.after(50, self._poll, len(jobs), 0, {} if collected is None else collected, on_finish)
 
     def _work(self, jobs: list[Job], action: Action) -> None:
         """Runs in a background thread so the window never freezes."""
@@ -404,7 +431,7 @@ class App(*_BASES):
         self,
         total: int,
         finished: int,
-        hashes: dict[str, Hashes],
+        collected: dict[str, Any],
         on_finish: Callable[[], None] | None,
     ) -> None:
         """Apply results from the worker thread; Tk may only be touched here."""
@@ -421,14 +448,14 @@ class App(*_BASES):
                     on_finish()
                 return
             finished += 1
-            if isinstance(value, Hashes):
-                hashes[row] = value
+            if isinstance(value, (Hashes, dict)):
+                collected[row] = value
             else:
                 self._show_outcome(row, value)
             self.progress.set(finished / total)
             if not self.stop_requested.is_set():
                 self._set_status(f"Processing {finished}/{total}…")
-        self.after(50, self._poll, total, finished, hashes, on_finish)
+        self.after(50, self._poll, total, finished, collected, on_finish)
 
     def _show_outcome(self, row: str, value: Result | str | None) -> None:
         """Show a result or an error message; extra copies get a row of their own."""
@@ -443,6 +470,8 @@ class App(*_BASES):
                 status = STATUS_RESTORED
             elif value.method.startswith("Removed:"):
                 status = STATUS_CLEANED
+            elif value.method.startswith("Edited:"):
+                status = STATUS_EDITED
             values = (value.output.name, status, value.before.md5, value.after.md5)
             self.table.item(row, values=values, tags=())
         elif value is None:
@@ -471,6 +500,7 @@ class App(*_BASES):
             self.clear_button,
             self.restore_button,
             self.clean_button,
+            self.edit_button,
             self.duplicates_button,
             self.report_button,
         ):
@@ -562,6 +592,75 @@ class App(*_BASES):
 
     def _set_status(self, text: str) -> None:
         self.status.configure(text=text)
+
+
+class MetadataDialog(ctk.CTkToplevel):
+    """A form with the common metadata fields of one or more files."""
+
+    HINTS = {"keywords": "separated by commas", "date": "2026-12-31 or 2026-12-31 18:30"}
+
+    def __init__(
+        self, app: App, current: list[dict[str, str]], on_save: Callable[[dict[str, str]], None]
+    ) -> None:
+        super().__init__(app)
+        self.on_save = on_save
+        self.title("Edit metadata")
+        self.geometry("560x330")
+        self.resizable(True, False)
+        self.transient(app)
+        self.columnconfigure(1, weight=1)
+
+        self.entries: dict[str, ctk.CTkEntry] = {}
+        self.initial: dict[str, str] = {}
+        for index, name in enumerate(FIELDS):
+            values = {tags.get(name, "") for tags in current}
+            # Files with different values get a hint instead of a value.
+            self.initial[name] = values.pop() if len(values) == 1 else ""
+            hint = "different values" if values else self.HINTS.get(name, "")
+            ctk.CTkLabel(self, text=name.capitalize()).grid(
+                row=index, column=0, sticky="w", padx=(20, 12), pady=(16 if index == 0 else 5, 5)
+            )
+            entry = ctk.CTkEntry(self, placeholder_text=hint)
+            entry.grid(row=index, column=1, sticky="ew", padx=(0, 20), pady=(16 if index == 0 else 5, 5))
+            if self.initial[name]:
+                entry.insert(0, self.initial[name])
+            self.entries[name] = entry
+
+        note = f"{len(current)} file(s). Empty fields keep their current value."
+        self.message = ctk.CTkLabel(self, text=note, text_color=("gray35", "gray65"), wraplength=520)
+        self.message.grid(row=len(FIELDS), column=0, columnspan=2, sticky="w", padx=20, pady=(8, 4))
+        buttons = ctk.CTkFrame(self, fg_color="transparent")
+        buttons.grid(row=len(FIELDS) + 1, column=0, columnspan=2, sticky="e", padx=20, pady=(4, 16))
+        app._secondary_button(buttons, "Cancel", self.destroy).pack(side="left", padx=8)
+        ctk.CTkButton(buttons, text="Save", width=110, command=self.save).pack(side="left")
+        self.bind("<Return>", lambda _e: self.save())
+        self.bind("<Escape>", lambda _e: self.destroy())
+        self.after(100, self._take_focus)
+
+    def _take_focus(self) -> None:
+        """Block the main window; this only works once the dialog is visible."""
+        if self.winfo_viewable():
+            self.grab_set()
+            self.focus_set()  # focusing a field would hide its hint
+        else:
+            self.after(100, self._take_focus)
+
+    def save(self) -> None:
+        changed = {
+            name: entry.get()
+            for name, entry in self.entries.items()
+            if entry.get().strip() != self.initial[name].strip()
+        }
+        try:
+            values = check_values(changed)
+        except ValueError as exc:
+            self.message.configure(text=f"Please check: {exc}.", text_color="#e5534b")
+            return
+        if not values:
+            self.message.configure(text="Nothing was changed yet.", text_color="#e5534b")
+            return
+        self.destroy()
+        self.on_save(values)
 
 
 def main(argv: Sequence[str] | None = None) -> None:

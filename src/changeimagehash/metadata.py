@@ -122,16 +122,25 @@ def _clean_exif(exif: bytes, removed: list[str]) -> bytes:
 # ------------------------------------------------------------------------ PNG
 
 
-def _clean_png(data: bytes, removed: list[str]) -> bytes:
-    out = [PNG_SIGNATURE]
+def png_chunks(data: bytes) -> Iterator[tuple[bytes, int, int]]:
+    """Yield ``(type, start, end)`` of every chunk up to and including IEND."""
     pos = len(PNG_SIGNATURE)
-    while True:
+    kind = b""
+    while kind != b"IEND":
         (length,) = struct.unpack_from(">I", data, pos)
         kind = data[pos + 4 : pos + 8]
         end = pos + 12 + length
         if len(kind) < 4 or end > len(data):
             raise FormatError("PNG file is damaged or cut off")
-        body = data[pos + 8 : end - 4]
+        yield kind, pos, end
+        pos = end
+
+
+def _clean_png(data: bytes, removed: list[str]) -> bytes:
+    out = [PNG_SIGNATURE]
+    end = 0
+    for kind, start, end in png_chunks(data):  # noqa: B007 (end is used after the loop)
+        body = data[start + 8 : end - 4]
         if kind == b"eXIf":
             kept = _clean_exif(body, removed)
             if kept:
@@ -143,11 +152,8 @@ def _clean_png(data: bytes, removed: list[str]) -> bytes:
             else:
                 removed.append(PNG_NAMES.get(kind, "Other data"))
         else:
-            out.append(data[pos:end])
-        pos = end
-        if kind == b"IEND":
-            break
-    if pos < len(data):
+            out.append(data[start:end])
+    if end < len(data):
         removed.append("Data after the image")
     return b"".join(out)
 
@@ -159,8 +165,11 @@ def _png_exif_chunk(exif: bytes) -> bytes:
 # ----------------------------------------------------------------------- JPEG
 
 
-def _clean_jpeg(data: bytes, removed: list[str]) -> bytes:
-    out = [b"\xff\xd8"]
+def jpeg_segments(data: bytes) -> Iterator[tuple[int, int, int]]:
+    """Yield ``(marker, start, end)`` of every segment up to the end of the image.
+
+    A "start of scan" segment includes the compressed pixels that follow it.
+    """
     pos = 2
     while True:
         if data[pos] != 0xFF:
@@ -169,22 +178,26 @@ def _clean_jpeg(data: bytes, removed: list[str]) -> bytes:
             pos += 1
         marker = data[pos + 1]
         if marker == 0xD9:  # end of image
-            out.append(b"\xff\xd9")
-            if pos + 2 < len(data):
-                removed.append("Data after the image")
-            return b"".join(out)
-
+            yield marker, pos, pos + 2
+            return
         (length,) = struct.unpack_from(">H", data, pos + 2)
         end = pos + 2 + length
         if length < 2 or end > len(data):
             raise FormatError("JPEG file is damaged or cut off")
-        out.append(_clean_jpeg_segment(marker, data[pos:end], removed))
+        if marker == 0xDA:
+            end = _jpeg_scan_end(data, end)
+        yield marker, pos, end
         pos = end
 
-        if marker == 0xDA:  # start of scan: compressed pixels follow until the next real marker
-            scan_end = _jpeg_scan_end(data, pos)
-            out.append(data[pos:scan_end])
-            pos = scan_end
+
+def _clean_jpeg(data: bytes, removed: list[str]) -> bytes:
+    out = [b"\xff\xd8"]
+    end = 0
+    for marker, start, end in jpeg_segments(data):  # noqa: B007 (end is used after the loop)
+        out.append(_clean_jpeg_segment(marker, data[start:end], removed))
+    if end < len(data):
+        removed.append("Data after the image")
+    return b"".join(out)
 
 
 def _jpeg_scan_end(data: bytes, pos: int) -> int:
@@ -240,31 +253,39 @@ def _clean_jpeg_segment(marker: int, segment: bytes, removed: list[str]) -> byte
 # ------------------------------------------------------------------------ GIF
 
 
-def _clean_gif(data: bytes, removed: list[str]) -> bytes:
+def gif_blocks(data: bytes) -> Iterator[tuple[int, int, int]]:
+    """Yield ``(kind, start, end)`` of every block after the header, including the trailer."""
     pos = 13 + _gif_palette_size(data[10])
-    out = [data[:pos]]
     while True:
         start, kind = pos, data[pos]
         if kind == 0x3B:  # trailer
-            out.append(b"\x3b")
-            if pos + 1 < len(data):
-                removed.append("Data after the image")
-            return b"".join(out)
+            yield kind, start, start + 1
+            return
         if kind == 0x2C:  # image: 10 byte header, optional palette, LZW code size, data
             pos = _gif_skip_blocks(data, pos + 11 + _gif_palette_size(data[pos + 9]))
-            out.append(data[start:pos])
         elif kind == 0x21:  # extension
-            label = data[pos + 1]
             pos = _gif_skip_blocks(data, pos + 2)
-            app = data[start + 3 : start + 14]
-            if label == 0xFE:
-                removed.append("Comment")
-            elif label == 0xFF and app not in GIF_KEEP_APPS:
-                removed.append("XMP" if app == b"XMP DataXMP" else "Other data")
-            else:
-                out.append(data[start:pos])
         else:
             raise FormatError("GIF file is damaged")
+        yield kind, start, pos
+
+
+def _clean_gif(data: bytes, removed: list[str]) -> bytes:
+    out: list[bytes] = []
+    end = 0
+    for kind, start, end in gif_blocks(data):  # noqa: B007 (end is used after the loop)
+        if not out:
+            out.append(data[:start])  # header and palette
+        app = data[start + 3 : start + 14]
+        if kind == 0x21 and data[start + 1] == 0xFE:
+            removed.append("Comment")
+        elif kind == 0x21 and data[start + 1] == 0xFF and app not in GIF_KEEP_APPS:
+            removed.append("XMP" if app == b"XMP DataXMP" else "Other data")
+        else:
+            out.append(data[start:end])
+    if end < len(data):
+        removed.append("Data after the image")
+    return b"".join(out)
 
 
 def _gif_palette_size(flags: int) -> int:
@@ -281,49 +302,63 @@ def _gif_skip_blocks(data: bytes, pos: int) -> int:
 # ----------------------------------------------------------------------- WEBP
 
 
-def _clean_webp(data: bytes, removed: list[str]) -> bytes:
+def webp_chunks(data: bytes) -> tuple[list[tuple[bytes, bytes]], int]:
+    """Return all ``(type, body)`` chunks and the offset where the file should end."""
     (riff_size,) = struct.unpack_from("<I", data, 4)
     file_end = 8 + riff_size
     if file_end > len(data):
         raise FormatError("WEBP file is cut off")
-
     chunks: list[tuple[bytes, bytes]] = []
     pos = 12
     while pos + 8 <= file_end:
-        kind = data[pos : pos + 4]
         (size,) = struct.unpack_from("<I", data, pos + 4)
         body = data[pos + 8 : pos + 8 + size]
         if len(body) < size:
             raise FormatError("WEBP file is cut off")
+        chunks.append((data[pos : pos + 4], body))
+        pos += 8 + size + size % 2  # chunks are padded to an even size
+    if not chunks:
+        raise FormatError("WEBP file is damaged")
+    return chunks, file_end
+
+
+def build_webp(chunks: list[tuple[bytes, bytes]]) -> bytes:
+    body = b"WEBP" + b"".join(
+        kind + struct.pack("<I", len(chunk)) + chunk + b"\x00" * (len(chunk) % 2) for kind, chunk in chunks
+    )
+    return b"RIFF" + struct.pack("<I", len(body)) + body
+
+
+def _clean_webp(data: bytes, removed: list[str]) -> bytes:
+    chunks, file_end = webp_chunks(data)
+    kept: list[tuple[bytes, bytes]] = []
+    exif_flag = 0
+    for kind, body in chunks:
         if kind in WEBP_KEEP:
-            chunks.append((kind, body))
+            kept.append((kind, body))
         elif kind == b"EXIF":
             # Some programs wrongly copy the JPEG header into this chunk.
-            kept = _clean_exif(body.removeprefix(EXIF_HEADER), removed)
-            if kept:
-                chunks.append((kind, kept))
+            exif = _clean_exif(body.removeprefix(EXIF_HEADER), removed)
+            if exif:
+                kept.append((kind, exif))
+                exif_flag = 0x08
         else:
             removed.append({b"XMP ": "XMP", b"C2PA": "Content Credentials"}.get(kind, "Other data"))
-        pos += 8 + size + size % 2  # chunks are padded to an even size
     # A single padding byte may legitimately be missing from the RIFF size.
     if data[file_end:].strip(b"\x00"):
         removed.append("Data after the image")
     if not removed:
         return data
-
-    has_exif = any(kind == b"EXIF" for kind, _ in chunks)
-    body = b"WEBP"
-    for kind, chunk in chunks:
-        if kind == b"VP8X":  # the header has flags for EXIF (8) and XMP (4)
-            chunk = bytes([chunk[0] & ~0x0C | (0x08 if has_exif else 0)]) + chunk[1:]
-        body += kind + struct.pack("<I", len(chunk)) + chunk + b"\x00" * (len(chunk) % 2)
-    return b"RIFF" + struct.pack("<I", len(body)) + body
+    if kept and kept[0][0] == b"VP8X":  # the header has flags for EXIF (8) and XMP (4)
+        header = kept[0][1]
+        kept[0] = (b"VP8X", bytes([header[0] & ~0x0C | exif_flag]) + header[1:])
+    return build_webp(kept)
 
 
 # ----------------------------------------------------------------------- TIFF
 
 
-class _Tiff:
+class Tiff:
     """Minimal reader for the tag directories (IFDs) of a classic TIFF file."""
 
     def __init__(self, data: bytes) -> None:
@@ -353,10 +388,55 @@ class _Tiff:
         start, end = self.span(entry)
         return [self.read(code, offset) for offset in range(start, end - size + 1, size)]
 
+    def value(self, entry: int) -> bytes:
+        """Return the raw bytes of a tag."""
+        start, end = self.span(entry)
+        return bytes(self.data[start:end])
+
+    def ifd_end(self, ifd: int) -> int:
+        """Return the offset after a directory, including its link to the next one."""
+        return ifd + 6 + self.read("H", ifd) * 12
+
+    def append(self, block: bytes) -> int:
+        """Add bytes at the end, at an even position as TIFF requires, and return where."""
+        self.data += b"\x00" * (len(self.data) % 2)
+        offset = len(self.data)
+        self.data += block
+        return offset
+
+    def image_spans(self, ifd: int) -> Iterator[tuple[int, int]]:
+        """Yield the byte ranges of the image data a directory refers to."""
+        positions = dict(self.entries(ifd))
+        for offsets_tag, sizes_tag in TIFF_IMAGE_DATA:
+            if offsets_tag in positions and sizes_tag in positions:
+                sizes = self.numbers(positions[sizes_tag])
+                for start, size in zip(self.numbers(positions[offsets_tag]), sizes, strict=False):
+                    yield start, start + size
+
+    def used_spans(self) -> list[tuple[int, int]]:
+        """Return every byte range that can be reached from the first directory."""
+        used: list[tuple[int, int]] = []
+        queue, seen = [self.read("I", 4)], set()
+        while queue:
+            ifd = queue.pop()
+            if not ifd or ifd in seen:
+                continue
+            seen.add(ifd)
+            end = self.ifd_end(ifd)
+            used.append((ifd, end))
+            for tag, entry in self.entries(ifd):
+                used.append(self.span(entry))
+                if tag in (TIFF_SUB_IFDS, TAG_EXIF_IFD, TAG_GPS_IFD, TAG_INTEROP_IFD):
+                    queue.extend(self.numbers(entry))
+            used.extend(self.image_spans(ifd))
+            if end <= len(self.data):  # the link is sometimes missing at the end of EXIF
+                queue.append(self.read("I", end - 4))
+        return used
+
 
 def _clean_tiff(data: bytes, removed: list[str]) -> bytes:
     """Drop tags in place, so no image data has to move, and blank out their old values."""
-    tiff = _Tiff(data)
+    tiff = Tiff(data)
     used: list[tuple[int, int]] = []  # byte ranges the image still needs
     unused: list[tuple[int, int]] = []  # byte ranges of removed values
     rewrites: list[tuple[int, list[bytes], int]] = []
@@ -368,7 +448,6 @@ def _clean_tiff(data: bytes, removed: list[str]) -> bytes:
             continue
         seen.add(ifd)
         kept: list[bytes] = []
-        positions = dict(tiff.entries(ifd))
         for tag, entry in tiff.entries(ifd):
             if tag in TIFF_NAMES:
                 removed.append(TIFF_NAMES[tag])
@@ -380,10 +459,7 @@ def _clean_tiff(data: bytes, removed: list[str]) -> bytes:
                 used.append(tiff.span(entry))
                 if tag == TIFF_SUB_IFDS:
                     queue.extend(tiff.numbers(entry))
-        for offsets_tag, sizes_tag in TIFF_IMAGE_DATA:
-            if offsets_tag in positions and sizes_tag in positions:
-                offsets, sizes = tiff.numbers(positions[offsets_tag]), tiff.numbers(positions[sizes_tag])
-                used.extend((start, start + size) for start, size in zip(offsets, sizes, strict=False))
+        used.extend(tiff.image_spans(ifd))
         count = len(list(tiff.entries(ifd)))
         next_ifd = tiff.read("I", ifd + 2 + count * 12)
         used.append((ifd, ifd + 6 + count * 12))
@@ -405,7 +481,7 @@ def _clean_tiff(data: bytes, removed: list[str]) -> bytes:
     return bytes(tiff.data)
 
 
-def _tiff_private_spans(tiff: _Tiff, pointer: int, removed: list[str]) -> Iterator[tuple[int, int]]:
+def _tiff_private_spans(tiff: Tiff, pointer: int, removed: list[str]) -> Iterator[tuple[int, int]]:
     """Yield the byte ranges of a whole EXIF or GPS directory and everything in it."""
     for ifd in tiff.numbers(pointer):
         for tag, entry in tiff.entries(ifd):

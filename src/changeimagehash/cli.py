@@ -12,6 +12,7 @@ from changeimagehash import __version__
 from changeimagehash.core import (
     CLEAN_SUFFIX,
     DEFAULT_SUFFIX,
+    EDITED_SUFFIX,
     MAX_PREFIX_LENGTH,
     RESTORED_SUFFIX,
     Result,
@@ -19,11 +20,14 @@ from changeimagehash.core import (
     check_prefix,
     clean_metadata,
     collect_files,
+    edit_metadata,
     group_duplicates,
     hash_file,
+    read_metadata,
     restore_original,
 )
 from changeimagehash.report import result_to_row, write_csv
+from changeimagehash.tags import FIELDS, check_values
 
 
 def _prefix(text: str) -> str:
@@ -31,6 +35,17 @@ def _prefix(text: str) -> str:
         return check_prefix(text)
     except ValueError as exc:
         raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _field(text: str) -> tuple[str, str]:
+    name, separator, value = text.partition("=")
+    try:
+        checked = check_values({name.strip().lower(): value})
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    if not separator or not checked:
+        raise argparse.ArgumentTypeError('expected FIELD=VALUE, for example author="Name"')
+    return next(iter(checked.items()))
 
 
 def _positive_int(text: str) -> int:
@@ -59,6 +74,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="remove EXIF, GPS, XMP, IPTC and comments instead of changing the hash",
     )
+    action.add_argument(
+        "--set-meta",
+        action="append",
+        type=_field,
+        metavar="FIELD=VALUE",
+        help=f"set a metadata field, can be repeated; fields: {', '.join(FIELDS)}",
+    )
+    action.add_argument("--show-meta", action="store_true", help="only show these metadata fields")
     action.add_argument(
         "--find-duplicates", action="store_true", help="only list identical files; nothing is changed"
     )
@@ -89,7 +112,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--suffix",
         help=f"suffix added to copies (default: {DEFAULT_SUFFIX!r}, "
-        f"{RESTORED_SUFFIX!r} with --restore, {CLEAN_SUFFIX!r} with --strip-metadata)",
+        f"{RESTORED_SUFFIX!r} with --restore, {CLEAN_SUFFIX!r} with --strip-metadata, "
+        f"{EDITED_SUFFIX!r} with --set-meta)",
     )
     parser.add_argument("-o", "--output-dir", metavar="DIR", help="save copies into this folder")
     parser.add_argument("-r", "--recursive", action="store_true", help="include images in subfolders")
@@ -108,11 +132,17 @@ def _check_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> No
         parser.error("--overwrite and --output-dir cannot be used together")
     if args.overwrite and args.copies > 1:
         parser.error("--overwrite and --copies cannot be used together")
-    if (args.restore or args.strip_metadata) and (args.copies > 1 or args.md5_prefix or args.no_marker):
-        action = "--restore" if args.restore else "--strip-metadata"
+    others = {
+        "--restore": args.restore,
+        "--strip-metadata": args.strip_metadata,
+        "--set-meta": args.set_meta,
+        "--show-meta": args.show_meta,
+    }
+    action = next((name for name, used in others.items() if used), None)
+    if action and (args.copies > 1 or args.md5_prefix or args.no_marker):
         parser.error(f"{action} cannot be combined with --copies, --md5-prefix or --no-marker")
-    if args.find_duplicates and args.report:
-        parser.error("--find-duplicates and --report cannot be used together")
+    if (args.find_duplicates or args.show_meta) and args.report:
+        parser.error("--report only works with actions that change files")
 
 
 def _find_duplicates(files: list[Path], as_json: bool) -> int:
@@ -137,6 +167,27 @@ def _find_duplicates(files: list[Path], as_json: bool) -> int:
     return 1 if failures else 0
 
 
+def _show_metadata(files: list[Path], as_json: bool) -> int:
+    rows, failures = [], 0
+    for path in files:
+        try:
+            values = read_metadata(path)
+        except (OSError, ValueError) as exc:
+            failures += 1
+            print(f"error: {path}: {exc}", file=sys.stderr)
+            continue
+        rows.append({"file": str(path), **values})
+        if not as_json:
+            print(path)
+            for name, value in values.items():
+                print(f"    {name:<12}{value}")
+            if not values:
+                print("    (none of these fields is set)")
+    if as_json:
+        print(json.dumps(rows, indent=2))
+    return 1 if failures else 0
+
+
 def _print_result(result: Result) -> None:
     print(f"{result.source} -> {result.output}  [{result.method}]")
     print(f"    MD5     {result.before.md5} -> {result.after.md5}")
@@ -145,6 +196,10 @@ def _print_result(result: Result) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the CLI and return the exit code: 0 ok, 1 some files failed, 2 nothing to do."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            # Old Windows consoles cannot show every character; print "?" instead of failing.
+            stream.reconfigure(errors="replace")
     parser = build_parser()
     args = parser.parse_args(argv)
     _check_args(parser, args)
@@ -155,6 +210,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     if args.find_duplicates:
         return _find_duplicates(files, args.json)
+    if args.show_meta:
+        return _show_metadata(files, args.json)
 
     options = {"overwrite": args.overwrite, "output_dir": args.output_dir}
     if args.suffix is not None:
@@ -167,6 +224,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             for _ in range(args.copies):
                 if args.restore:
                     result = restore_original(path, **options)
+                elif args.set_meta:
+                    result = edit_metadata(path, dict(args.set_meta), **options)
                 elif args.strip_metadata:
                     result = clean_metadata(path, **options)
                     if result is None:
@@ -188,7 +247,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.json:
         print(json.dumps([result_to_row(result) for result in results], indent=2))
     else:
-        verb = "restored" if args.restore else "cleaned" if args.strip_metadata else "changed"
+        verb = "changed"
+        if args.restore:
+            verb = "restored"
+        elif args.strip_metadata:
+            verb = "cleaned"
+        elif args.set_meta:
+            verb = "edited"
         no_metadata = f" {skipped} without metadata," if skipped else ""
         print(f"\nDone: {len(results)} {verb},{no_metadata} {failures} failed.")
 

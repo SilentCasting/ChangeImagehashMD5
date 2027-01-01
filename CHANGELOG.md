@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- The "Inspection" and "Edit metadata" windows now show the icon of the app.
+- Clearer message when every file in the list is already done.
+
 ## [1.5.0] - 2026-12-31
 
 ### Added

@@ -61,13 +61,20 @@ Action = Callable[[Path], "Result | Hashes | Inspection | dict[str, str] | None"
 _BASES = (ctk.CTk, TkinterDnD.DnDWrapper) if TkinterDnD else (ctk.CTk,)
 
 
+def _set_icon(window: ctk.CTk | ctk.CTkToplevel) -> None:
+    icon = ASSETS / "icon.ico"
+    if sys.platform == "win32" and icon.exists():
+        # CustomTkinter sets its own icon ~200 ms after start; ours must come later.
+        window.after(300, lambda: window.iconbitmap(str(icon)))
+
+
 class App(*_BASES):
     def __init__(self, initial_paths: Sequence[str] = ()) -> None:
         super().__init__()
         self.title("Change Image Hash")
         self.geometry("1020x680")
         self.minsize(900, 540)
-        self._set_icon()
+        _set_icon(self)
 
         self.dnd_enabled = self._init_dnd()
         self.paths: dict[str, Path] = {}  # table row id -> file
@@ -95,12 +102,6 @@ class App(*_BASES):
             self.add_paths(initial_paths)
 
     # ----------------------------------------------------------------- setup
-
-    def _set_icon(self) -> None:
-        icon = ASSETS / "icon.ico"
-        if sys.platform == "win32" and icon.exists():
-            # CustomTkinter sets its own icon ~200 ms after start; ours must come later.
-            self.after(300, lambda: self.iconbitmap(str(icon)))
 
     def _init_dnd(self) -> bool:
         """Load the tkdnd Tcl extension; return False if it is unavailable."""
@@ -407,7 +408,10 @@ class App(*_BASES):
 
     def _confirm(self, jobs: list[Job], overwrite: bool, restorable: bool = True) -> bool:
         if not jobs:
-            self._set_status("Nothing to do: add some images first.")
+            if self.paths:
+                self._set_status("All files are done. Clear the list to add them again.")
+            else:
+                self._set_status("Nothing to do: add some images first.")
             return False
         question = f"{len(jobs)} file(s) will be modified in place. Continue?"
         if not restorable:
@@ -624,6 +628,7 @@ class MetadataDialog(ctk.CTkToplevel):
         self.geometry("560x330")
         self.resizable(True, False)
         self.transient(app)
+        _set_icon(self)
         self.columnconfigure(1, weight=1)
 
         self.entries: dict[str, ctk.CTkEntry] = {}
@@ -688,6 +693,7 @@ class InspectionWindow(ctk.CTkToplevel):
         self.geometry("720x480")
         self.minsize(480, 300)
         self.transient(app)
+        _set_icon(self)
 
         ctk.CTkLabel(
             self,

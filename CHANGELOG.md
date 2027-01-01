@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [1.5.1] - 2027-01-01
 
 ### Fixed
 - The "Inspection" and "Edit metadata" windows now show the icon of the app.
